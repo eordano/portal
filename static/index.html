@@ -1,0 +1,1460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Portal</title>
+<style>
+  :root{
+    /* palette */
+    --bg:#0b0f14; --surface:#12181f; --surface-2:#171f28; --border:#222b36; --border-strong:#30363d;
+    --text:#e6edf3; --muted:#8b96a5; --faint:#5b6675;
+    --accent:#60a5fa; --accent-strong:#3b82f6; --on-accent:#06101f;
+    --user:#1d4ed8; --success:#3fb950; --danger:#f85149; --live:#f85149; --warn:#d29922; --llm:#bc8cff; --err:#7f1d1d;
+    /* type */
+    --font-ui:-apple-system,system-ui,'Segoe UI',sans-serif;
+    --font-mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+    --fs-xs:12px; --fs-sm:13px; --fs-base:15px; --fs-read:17px; --fs-lg:20px; --fs-xl:24px;
+    --lh-ui:1.5; --lh-read:1.7;
+    /* space / radii / elevation / motion */
+    --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:24px; --sp-6:32px;
+    --r-sm:8px; --r-md:12px; --r-lg:16px; --r-pill:999px;
+    --shadow-1:0 4px 24px rgba(0,0,0,.45); --shadow-2:0 2px 10px rgba(0,0,0,.35);
+    --ease:cubic-bezier(.2,.6,.2,1); --dur-1:120ms; --dur-2:180ms; --dur-3:240ms;
+    /* portal-dictation mic binding (Path B) */
+    --pd-size:44px; --pd-bg:var(--surface); --pd-fg:var(--text); --pd-accent:var(--accent);
+    --pd-recording-bg:var(--live); --pd-recording-fg:#fff; --pd-pending-bg:rgba(96,165,250,.18);
+  }
+  *{ box-sizing:border-box; margin:0; padding:0; }
+  html,body{ height:100%; }
+  body{
+    height:100dvh; display:flex; flex-direction:column;
+    font:var(--fs-base)/var(--lh-ui) var(--font-ui);
+    background:var(--bg); color:var(--text);
+    -webkit-tap-highlight-color:transparent;
+    overflow:hidden;
+  }
+  .sr-only{
+    position:absolute; width:1px; height:1px; padding:0; margin:-1px;
+    overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0;
+  }
+
+  /* ── Ambient viz ─────────────────────────────────────────── */
+  #viz-canvas{ position:fixed; inset:0; width:100vw; height:100vh; z-index:0; }
+
+  /* ── Header ──────────────────────────────────────────────── */
+  #hdr{
+    position:sticky; top:0; z-index:5;
+    display:flex; align-items:center; gap:var(--sp-3);
+    padding:var(--sp-2) var(--sp-4);
+    padding-top:calc(var(--sp-2) + env(safe-area-inset-top));
+    background:rgba(11,15,20,.72);
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+    border-bottom:1px solid var(--border);
+  }
+  #hdr .title{ font-size:var(--fs-base); font-weight:700; letter-spacing:.2px; }
+  #hdr .room-label{ font-size:var(--fs-sm); color:var(--muted); }
+  #hdr .hdr-spacer{ flex:1; }
+  #health,#bridge{ display:inline-flex; align-items:center; gap:6px; font-size:var(--fs-xs); color:var(--muted); }
+  #health .dot,#bridge .dot{ width:8px; height:8px; border-radius:50%; background:#4b5563; transition:background var(--dur-2) var(--ease); }
+  #bridge[data-connected="true"] .dot{ background:#34d399; }
+  #health[data-up="true"] .dot{ background:#34d399; }
+  #health[data-up="false"] .dot{ background:var(--danger); }
+  .icon-btn{
+    width:36px; height:36px; flex-shrink:0;
+    display:inline-flex; align-items:center; justify-content:center;
+    border:1px solid var(--border); border-radius:var(--r-sm);
+    background:var(--surface); color:var(--muted);
+    cursor:pointer; transition:color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+  }
+  .icon-btn:hover{ color:var(--text); border-color:var(--accent); }
+  .icon-btn:active{ transform:scale(.96); }
+  .icon-btn.active{ color:var(--accent); border-color:var(--accent); }
+
+  /* ── Thread (the spine) ──────────────────────────────────── */
+  #thread{
+    flex:1; overflow-y:auto; overscroll-behavior:contain;
+    position:relative; z-index:1;
+    display:flex; flex-direction:column; gap:var(--sp-3);
+    padding:var(--sp-4);
+    width:100%; max-width:720px; margin:0 auto;
+  }
+
+  /* Empty state */
+  #empty-state{ margin-top:var(--sp-5); }
+  #empty-state h2{ font-size:var(--fs-lg); font-weight:700; margin-bottom:var(--sp-3); }
+  #empty-state ul{ list-style:none; display:flex; flex-direction:column; gap:var(--sp-2); color:var(--muted); font-size:var(--fs-sm); }
+  #empty-state .empty-down{ display:none; color:var(--danger); font-weight:600; }
+  body.server-down #empty-state .empty-normal{ display:none; }
+  body.server-down #empty-state .empty-down{ display:block; }
+  body.server-down #empty-state{ border-color:var(--danger); }
+
+  .card{
+    background:var(--surface); border:1px solid var(--border);
+    border-radius:var(--r-md); padding:var(--sp-4);
+  }
+
+  /* Chat bubbles */
+  .msg{
+    position:relative; max-width:85%;
+    padding:9px 12px; border-radius:var(--r-lg);
+    white-space:pre-wrap; overflow-wrap:break-word;
+    font-size:var(--fs-read); line-height:var(--lh-read);
+    animation:msg-in var(--dur-1) var(--ease);
+  }
+  @keyframes msg-in{ from{ opacity:0; transform:translateY(6px); } to{ opacity:1; transform:none; } }
+  .msg[data-role="user"]{ background:var(--user); margin-left:auto; border-bottom-right-radius:4px; }
+  .msg[data-role="assistant"]{ background:var(--surface); border:1px solid var(--border); border-bottom-left-radius:4px; }
+  .msg[data-role="error"]{ background:var(--err); }
+  .msg-copy{
+    position:absolute; top:4px; right:4px;
+    font-size:11px; padding:2px 8px; border-radius:var(--r-pill);
+    border:1px solid var(--border-strong); background:rgba(0,0,0,.35); color:var(--muted);
+    cursor:pointer; opacity:0; transition:opacity var(--dur-1) var(--ease);
+  }
+  .msg[data-role="assistant"]:hover .msg-copy,
+  .msg-copy:focus-visible{ opacity:1; }
+  .note{ text-align:center; font-size:var(--fs-xs); color:var(--muted); font-family:var(--font-mono); word-break:break-word; }
+
+  /* Typing indicator */
+  .typing{ display:inline-flex; }
+  .typing-dots{ display:inline-flex; gap:4px; align-items:center; height:20px; }
+  .typing-dots span{ width:6px; height:6px; border-radius:50%; background:var(--muted); animation:typing-bounce 1.2s infinite ease-in-out; }
+  .typing-dots span:nth-child(2){ animation-delay:.15s; }
+  .typing-dots span:nth-child(3){ animation-delay:.3s; }
+  @keyframes typing-bounce{ 0%,60%,100%{ transform:translateY(0); opacity:.5; } 30%{ transform:translateY(-4px); opacity:1; } }
+
+  /* ── Live session card ───────────────────────────────────── */
+  .live-card{ animation:msg-in var(--dur-2) var(--ease); }
+  .live-head{ display:flex; align-items:center; gap:var(--sp-2); margin-bottom:var(--sp-3); }
+  .rec-dot{ width:10px; height:10px; border-radius:50%; background:var(--live); animation:rec-pulse 1.2s infinite ease-in-out; }
+  .live-card[data-state="processing"] .rec-dot{ background:var(--warn); animation:none; }
+  @keyframes rec-pulse{ 0%,100%{ opacity:1; transform:scale(1); } 50%{ opacity:.4; transform:scale(.85); } }
+  .rec-label{ font-size:var(--fs-xs); font-weight:700; letter-spacing:.5px; color:var(--live); }
+  .live-card[data-state="processing"] .rec-label{ color:var(--warn); }
+  .live-elapsed{ font-size:var(--fs-xs); color:var(--muted); font-variant-numeric:tabular-nums; }
+  .live-spacer{ flex:1; }
+  .live-text{ font-size:var(--fs-read); line-height:var(--lh-read); text-align:left; word-break:break-word; min-height:1.4em; }
+  .live-text:empty::after{ content:'Listening…'; color:var(--faint); font-style:italic; font-size:var(--fs-sm); }
+  .w-done{ color:var(--text); }
+  .w-pending{ color:var(--warn); text-decoration:underline; text-decoration-color:rgba(210,153,34,.4); text-underline-offset:2px; }
+  .w-fast{ color:var(--muted); font-style:italic; }
+
+  .pill-btn{
+    font:inherit; font-size:var(--fs-sm);
+    padding:6px 12px; border-radius:var(--r-pill);
+    border:1px solid var(--border-strong); background:var(--surface-2); color:var(--text);
+    cursor:pointer; transition:all var(--dur-1) var(--ease);
+  }
+  .pill-btn:hover{ border-color:var(--accent); }
+  .pill-btn:active{ transform:scale(.96); }
+  .pill-btn.danger{ color:#fff; background:var(--live); border-color:var(--live); }
+  .pill-btn.primary{ background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+
+  /* ── Capture message card ────────────────────────────────── */
+  .capture-card{ animation:msg-in var(--dur-3) var(--ease); }
+  .cap-head{ margin-bottom:var(--sp-3); }
+  .cap-title{ font-size:var(--fs-xs); text-transform:uppercase; letter-spacing:.4px; color:var(--muted); font-weight:600; }
+  .cap-summary{ font-size:var(--fs-sm); color:var(--text); margin-top:var(--sp-1); line-height:1.4; }
+  .cap-summary.placeholder{ color:var(--muted); font-style:italic; }
+  .cap-tabs{ display:flex; gap:var(--sp-1); margin-bottom:var(--sp-2); }
+  .cap-tab{
+    font:inherit; font-size:var(--fs-xs); text-transform:uppercase; letter-spacing:.3px; font-weight:600;
+    padding:5px 12px; border-radius:var(--r-sm);
+    border:1px solid transparent; background:transparent; color:var(--muted); cursor:pointer;
+  }
+  .cap-tab.active{ color:var(--text); background:var(--surface-2); border-color:var(--border); }
+  .cap-text{
+    width:100%; min-height:96px; resize:vertical;
+    font:inherit; font-size:var(--fs-read); line-height:var(--lh-read);
+    padding:var(--sp-2); border-radius:var(--r-sm);
+    background:var(--bg); border:1px solid var(--border); color:var(--text);
+  }
+  .cap-text:focus{ outline:none; border-color:var(--accent); }
+  .cap-actions{ display:flex; flex-wrap:wrap; gap:var(--sp-2); margin-top:var(--sp-3); }
+
+  /* ── Connection line ─────────────────────────────────────── */
+  #conn{ font-size:11px; color:var(--muted); text-align:center; min-height:16px; padding:2px 0; z-index:1; }
+
+  /* ── Composer ────────────────────────────────────────────── */
+  #composer{
+    position:sticky; bottom:0; z-index:5;
+    background:rgba(11,15,20,.78);
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+    border-top:1px solid var(--border);
+    padding:var(--sp-3) var(--sp-3);
+    padding-bottom:calc(var(--sp-3) + env(safe-area-inset-bottom));
+  }
+  .composer-row{
+    display:flex; align-items:flex-end; gap:var(--sp-2);
+    width:100%; max-width:720px; margin:0 auto;
+  }
+  #dict-chip{
+    width:100%; max-width:720px; margin:0 auto var(--sp-2);
+    display:flex; align-items:center; gap:6px;
+    font-size:var(--fs-xs); color:var(--accent);
+  }
+  #dict-chip .chip-dot{ width:8px; height:8px; border-radius:50%; background:var(--live); animation:rec-pulse 1.2s infinite ease-in-out; }
+  .round-btn{
+    width:44px; height:44px; min-width:44px; flex-shrink:0;
+    border-radius:var(--r-pill);
+    display:inline-flex; align-items:center; justify-content:center;
+    border:1px solid var(--border); background:var(--surface); color:var(--text);
+    cursor:pointer; padding:0; transition:all var(--dur-1) var(--ease);
+  }
+  .round-btn:hover{ border-color:var(--accent); }
+  .round-btn:active{ transform:scale(.94); }
+  .round-btn:disabled{ opacity:.4; cursor:not-allowed; }
+  .round-btn.primary{ background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+  .capture-btn .cap-glyph{
+    width:18px; height:18px; border-radius:50%; background:var(--live);
+    transition:all var(--dur-2) var(--ease);
+  }
+  .capture-btn.recording{ border-color:var(--live); box-shadow:0 0 0 3px rgba(248,81,73,.22); }
+  .capture-btn.recording .cap-glyph{ width:15px; height:15px; border-radius:4px; }
+  .capture-btn.processing .cap-glyph{ background:var(--warn); border-radius:50%; animation:rec-pulse 1.2s infinite ease-in-out; }
+  /* composer mic (Path B) — class/attribute selectors ONLY (never #mic-dictate) */
+  .composer-mic svg{ width:22px; height:22px; }
+  .pd-mic[data-state="connecting"],
+  .pd-mic[data-state="committing"]{ box-shadow:0 0 0 3px rgba(210,153,34,.18); }
+  .pd-mic[data-state="listening"]{ box-shadow:0 0 0 3px rgba(96,165,250,.25); }
+  .pd-mic[data-state="paused-no-audio"],
+  .pd-mic[data-state="paused-muted"]{ box-shadow:0 0 0 3px rgba(210,153,34,.35); }
+  #input{
+    flex:1; resize:none; max-height:120px; min-height:44px;
+    padding:10px 14px; border-radius:18px;
+    border:1px solid var(--border); background:var(--bg); color:var(--text);
+    font:inherit; font-size:var(--fs-base); line-height:1.4;
+  }
+  #input:focus{ outline:none; border-color:var(--accent); }
+
+  /* ── Screen PiP ──────────────────────────────────────────── */
+  #screen-pip{
+    position:fixed; bottom:96px; right:16px; width:220px;
+    background:#000; border:1px solid var(--border); border-radius:var(--r-md);
+    overflow:hidden; z-index:50; display:none; cursor:pointer;
+    box-shadow:var(--shadow-1); transition:all var(--dur-3) var(--ease);
+  }
+  #screen-pip.visible{ display:block; }
+  #screen-pip.maximized{ top:16px; left:16px; right:16px; bottom:16px; width:auto; z-index:95; border-radius:var(--r-lg); }
+  #screen-pip video{ width:100%; display:block; }
+  #screen-pip-label{
+    position:absolute; bottom:0; left:0; right:0;
+    font-size:10px; color:var(--muted); text-align:center; padding:4px 8px; background:rgba(0,0,0,.7);
+  }
+
+  /* ── Drawers ─────────────────────────────────────────────── */
+  #settings-overlay,#history-overlay{
+    position:fixed; inset:0; background:rgba(0,0,0,.5); z-index:100;
+  }
+  [hidden]{ display:none !important; }
+  .drawer{
+    position:fixed; top:0; height:100%; z-index:101;
+    width:min(92vw,380px);
+    background:var(--surface); display:flex; flex-direction:column;
+    transition:transform var(--dur-3) var(--ease);
+    padding-top:env(safe-area-inset-top);
+  }
+  .drawer.right{ right:0; border-left:1px solid var(--border); transform:translateX(100%); }
+  .drawer.left{ left:0; border-right:1px solid var(--border); transform:translateX(-100%); }
+  .drawer.right.open,.drawer.left.open{ transform:translateX(0); }
+  .drawer-head{
+    display:flex; align-items:center; gap:var(--sp-2);
+    padding:var(--sp-3) var(--sp-4);
+    border-bottom:1px solid var(--border);
+  }
+  .drawer-head h2{ font-size:var(--fs-base); font-weight:600; flex:1; }
+  .drawer-tabs{ display:flex; flex:1; }
+  .drawer-tab{
+    flex:1; padding:10px 8px; font:inherit; font-size:var(--fs-xs); font-weight:600;
+    text-transform:uppercase; letter-spacing:.3px;
+    background:none; border:none; border-bottom:2px solid transparent;
+    color:var(--muted); cursor:pointer;
+  }
+  .drawer-tab.active{ color:var(--accent); border-bottom-color:var(--accent); }
+  .drawer-body{ flex:1; overflow-y:auto; padding:var(--sp-4); padding-bottom:calc(var(--sp-4) + env(safe-area-inset-bottom)); }
+  .tab-panel{ display:none; }
+  .tab-panel.active{ display:block; }
+
+  .cfg-section{ margin-bottom:var(--sp-5); }
+  .cfg-legend{ font-size:var(--fs-xs); text-transform:uppercase; letter-spacing:.4px; color:var(--muted); font-weight:700; margin-bottom:var(--sp-2); }
+  .cfg-field{ margin-bottom:var(--sp-3); }
+  .cfg-field label{ display:block; font-size:var(--fs-xs); color:var(--muted); margin-bottom:4px; }
+  .cfg-field input,.cfg-field select,.cfg-field textarea{
+    width:100%; font:inherit; font-size:var(--fs-sm);
+    padding:8px 10px; border-radius:var(--r-sm);
+    background:var(--bg); border:1px solid var(--border); color:var(--text);
+  }
+  .cfg-field input:focus,.cfg-field select:focus,.cfg-field textarea:focus{ outline:none; border-color:var(--accent); }
+  .cfg-field textarea{ resize:vertical; min-height:90px; line-height:1.4; }
+  .cfg-hint{ font-size:11px; color:var(--faint); margin-top:4px; }
+  #agent-status{ font-size:11px; color:var(--muted); margin-top:var(--sp-2); word-break:break-word; }
+  .btn-solid{
+    font:inherit; font-size:var(--fs-sm); font-weight:600;
+    padding:9px 16px; border-radius:var(--r-sm); border:none;
+    background:var(--accent); color:var(--on-accent); cursor:pointer;
+  }
+  .btn-ghost{
+    font:inherit; font-size:var(--fs-xs);
+    padding:6px 12px; border-radius:var(--r-sm);
+    border:1px solid var(--border); background:var(--surface); color:var(--muted); cursor:pointer;
+    transition:all var(--dur-1) var(--ease);
+  }
+  .btn-ghost:hover{ color:var(--text); border-color:var(--accent); }
+
+  /* Debug log */
+  #debug-log{ font-family:var(--font-mono); }
+  .debug-entry{ display:flex; gap:6px; border-bottom:1px solid #21262d; padding:3px 0; font-size:11px; line-height:1.6; }
+  .debug-ts{ color:var(--muted); min-width:66px; flex-shrink:0; font-variant-numeric:tabular-nums; }
+  .debug-src{ min-width:52px; font-weight:600; flex-shrink:0; }
+  .debug-src.fast{ color:var(--success); }
+  .debug-src.quality{ color:var(--accent); }
+  .debug-src.llm{ color:var(--llm); }
+  .debug-src.system{ color:var(--muted); }
+  .debug-src.chat{ color:var(--accent); }
+  .debug-msevt{ display:inline-flex; align-items:baseline; gap:6px; min-width:84px; flex-shrink:0; font-variant-numeric:tabular-nums; }
+  .debug-ms{ color:#db6d28; }
+  .debug-evt{ color:var(--muted); }
+  .debug-detail{ color:var(--text); flex:1; word-break:break-word; }
+
+  /* Screen panel */
+  #screenshot-strip{ display:flex; gap:4px; overflow-x:auto; padding:var(--sp-2) 0; }
+  #screenshot-strip img{ height:52px; border-radius:4px; border:1px solid var(--border); opacity:.75; }
+  #screenshot-strip img:hover{ opacity:1; }
+
+  /* History */
+  #history-actions-bar{ display:flex; align-items:center; gap:var(--sp-2); padding:var(--sp-2) var(--sp-4); border-bottom:1px solid var(--border); background:rgba(0,0,0,.15); }
+  #history-count{ flex:1; font-size:11px; color:var(--muted); }
+  #history-list{ padding:var(--sp-2); overflow-y:auto; flex:1; }
+  .history-empty{ padding:var(--sp-5) var(--sp-4); text-align:center; color:var(--muted); font-size:var(--fs-xs); font-style:italic; }
+  .history-item{ padding:10px 12px; margin-bottom:6px; background:var(--bg); border:1px solid var(--border); border-radius:var(--r-sm); cursor:pointer; transition:border-color var(--dur-1) var(--ease); }
+  .history-item:hover{ border-color:var(--accent); }
+  .history-head{ display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; }
+  .history-ts{ font-size:10px; color:var(--muted); }
+  .history-row-actions .icon-btn{ width:24px; height:24px; font-size:14px; }
+  .history-summary{ font-size:var(--fs-xs); color:var(--text); margin-bottom:4px; line-height:1.4; }
+  .history-summary.placeholder{ color:var(--muted); font-style:italic; }
+  .history-preview{ font-size:11px; color:var(--muted); line-height:1.4; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+
+  /* Inline confirm */
+  .inline-confirm{ display:inline-flex; align-items:center; gap:8px; animation:msg-in var(--dur-1) var(--ease); }
+  .inline-confirm-yes{ color:var(--success) !important; border-color:var(--success) !important; }
+  .inline-confirm-yes:hover{ background:var(--success) !important; color:#000 !important; }
+  .inline-confirm-no{ color:var(--muted) !important; border-color:var(--border) !important; }
+  .inline-confirm svg{ display:block; }
+
+  /* Toast */
+  #toast{
+    position:fixed; top:calc(16px + env(safe-area-inset-top)); left:50%;
+    transform:translateX(-50%) translateY(-70px);
+    background:var(--success); color:#000;
+    padding:8px 20px; border-radius:var(--r-sm);
+    font-size:var(--fs-sm); font-weight:600;
+    opacity:0; transition:all var(--dur-3) var(--ease); z-index:200;
+    max-width:80vw; text-align:center; word-break:break-word; pointer-events:none;
+  }
+  #toast.show{ transform:translateX(-50%) translateY(0); opacity:1; }
+
+  /* ── Responsive ──────────────────────────────────────────── */
+  @media (min-width:720px){
+    #screen-pip{ width:280px; }
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{ animation:none !important; transition:none !important; }
+  }
+  /* Theme-aware: this UI commits to a refined dark look in both schemes. */
+  :root[data-theme="light"]{ color-scheme:dark; }
+</style>
+</head>
+<body>
+<canvas id="viz-canvas" aria-hidden="true"></canvas>
+
+<header id="hdr">
+  <span class="title">Portal</span>
+  <span id="room-label" class="room-label">#default</span>
+  <span class="hdr-spacer"></span>
+  <span id="health" data-up="true" title="Server status"><span class="dot"></span><span id="health-label" class="sr-only">online</span></span>
+  <span id="bridge" data-connected="false" title="Console bridge"><span class="dot"></span><span id="bridge-label">no console</span></span>
+  <button id="btn-history" class="icon-btn" type="button" aria-label="History">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 6 4.8 7.3 7.5 4.6"/><polyline points="3.5 12 4.8 13.3 7.5 10.6"/><polyline points="3.5 18 4.8 19.3 7.5 16.6"/><line x1="11" y1="6" x2="21" y2="6"/><line x1="11" y1="12" x2="21" y2="12"/><line x1="11" y1="18" x2="21" y2="18"/></svg>
+  </button>
+  <button id="btn-settings" class="icon-btn" type="button" aria-label="Settings">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
+  </button>
+</header>
+
+<main id="thread" aria-live="polite">
+  <div id="empty-state" class="card">
+    <h2>Talk or type</h2>
+    <ul>
+      <li class="empty-normal">Tap 🎙 to voice-type a message.</li>
+      <li class="empty-normal">Press ⬤ (or Space) to start a live capture.</li>
+      <li class="empty-normal">Console tools appear when a bridge joins <b id="empty-room">#default</b>.</li>
+      <li class="empty-down">Server is down — check connection.</li>
+    </ul>
+  </div>
+</main>
+
+<div id="conn"></div>
+
+<footer id="composer">
+  <div id="dict-chip" hidden aria-live="polite"><span class="chip-dot"></span>listening…</div>
+  <div class="composer-row">
+    <button id="btn-capture" class="round-btn capture-btn" type="button" aria-label="Start live capture" aria-pressed="false">
+      <span class="cap-glyph" aria-hidden="true"></span>
+    </button>
+    <button id="mic-dictate" class="round-btn composer-mic" type="button" hidden aria-label="Dictate into message">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+    </button>
+    <textarea id="input" rows="1" enterkeyhint="send" placeholder="Message… (Space = live capture)" aria-label="Message"></textarea>
+    <button id="send" class="round-btn primary" type="button" aria-label="Send">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+    </button>
+  </div>
+</footer>
+
+<div id="screen-pip">
+  <video id="screen-video" autoplay muted playsinline></video>
+  <div id="screen-pip-label">Click to expand</div>
+</div>
+
+<!-- ── Settings drawer ─────────────────────────────────────── -->
+<div id="settings-overlay" hidden></div>
+<aside id="settings-drawer" class="drawer right" role="dialog" aria-label="Settings" aria-modal="true">
+  <div class="drawer-head">
+    <div class="drawer-tabs">
+      <button id="tab-settings" class="drawer-tab active" type="button" data-tab="settings">Settings</button>
+      <button id="tab-log" class="drawer-tab" type="button" data-tab="log">Log</button>
+      <button id="tab-screen" class="drawer-tab" type="button" data-tab="screen">Screen</button>
+    </div>
+    <button id="close-settings" class="icon-btn" type="button" aria-label="Close settings">&times;</button>
+  </div>
+  <div class="drawer-body">
+    <section id="panel-settings" class="tab-panel active" data-tab="settings">
+      <div class="cfg-section">
+        <div class="cfg-legend">Room</div>
+        <div class="cfg-field">
+          <label for="cfg-room">Room (shared with node connect.mjs --room …)</label>
+          <input id="cfg-room" placeholder="default">
+          <div class="cfg-hint">Changing room reloads the page.</div>
+        </div>
+      </div>
+      <div class="cfg-section">
+        <div class="cfg-legend">Agent endpoint</div>
+        <div class="cfg-field">
+          <label for="cfg-agent-api">Agent API format</label>
+          <select id="cfg-agent-api">
+            <option value="">server default</option>
+            <option value="openai">openai (/v1/chat/completions)</option>
+            <option value="anthropic">anthropic (/v1/messages)</option>
+          </select>
+        </div>
+        <div class="cfg-field">
+          <label for="cfg-agent-host">Agent host (blank = server default)</label>
+          <input id="cfg-agent-host" placeholder="api.anthropic.com">
+        </div>
+        <div class="cfg-field">
+          <label for="cfg-agent-model">Agent model (blank = server default)</label>
+          <input id="cfg-agent-model" placeholder="claude-opus-5">
+        </div>
+        <div class="cfg-field">
+          <label for="cfg-agent-key">Agent API key</label>
+          <input id="cfg-agent-key" type="password" autocomplete="off" placeholder="sk-…">
+          <div class="cfg-hint">Kept in this browser; blank = server key.</div>
+        </div>
+        <div id="agent-status"></div>
+        <button id="btn-reset-chat" class="btn-ghost" type="button" style="margin-top:8px">Reset conversation</button>
+      </div>
+      <div class="cfg-section">
+        <div class="cfg-legend">Composer dictation</div>
+        <div class="cfg-field">
+          <label for="cfg-url">Dictation WebSocket URL (speaches /v1/realtime?intent=transcription)</label>
+          <input id="cfg-url" placeholder="wss://host/v1/realtime?intent=transcription">
+        </div>
+        <div class="cfg-field">
+          <label for="cfg-model">Dictation model</label>
+          <input id="cfg-model" placeholder="Systran/faster-whisper-small">
+        </div>
+      </div>
+      <div class="cfg-section">
+        <div class="cfg-legend">Live capture</div>
+        <div class="cfg-field">
+          <label for="cfg-quality-model">Quality STT model</label>
+          <select id="cfg-quality-model">
+            <option value="Systran/faster-whisper-large-v3">faster-whisper-large-v3</option>
+            <option value="stt-default">stt-default</option>
+            <option value="whisper-1">whisper-1</option>
+          </select>
+        </div>
+        <div class="cfg-field">
+          <label for="cfg-llm-prompt">LLM cleanup instructions</label>
+          <textarea id="cfg-llm-prompt" rows="5" placeholder="System prompt for transcription cleanup"></textarea>
+          <button id="cfg-llm-prompt-reset" class="btn-ghost" type="button" style="margin-top:6px">Reset to default</button>
+        </div>
+      </div>
+      <button id="cfg-save" class="btn-solid" type="button">Save</button>
+    </section>
+
+    <section id="panel-log" class="tab-panel" data-tab="log">
+      <div id="debug-log"></div>
+    </section>
+
+    <section id="panel-screen" class="tab-panel" data-tab="screen">
+      <button id="btn-screen" class="btn-ghost" type="button" style="margin-bottom:12px">Share screen</button>
+      <div class="cfg-field">
+        <label for="cfg-screenshot-interval">Capture every N seconds</label>
+        <input id="cfg-screenshot-interval" type="number" min="3" max="60" value="10" style="width:90px">
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin:8px 0 4px">Captured screenshots (local only):</div>
+      <div id="screenshot-strip"></div>
+    </section>
+  </div>
+</aside>
+
+<!-- ── History drawer ──────────────────────────────────────── -->
+<div id="history-overlay" hidden></div>
+<aside id="history-drawer" class="drawer left" role="dialog" aria-label="History" aria-modal="true">
+  <div class="drawer-head">
+    <h2>History</h2>
+    <button id="close-history" class="icon-btn" type="button" aria-label="Close history">&times;</button>
+  </div>
+  <div id="history-actions-bar">
+    <span id="history-count"></span>
+    <button id="history-clear" class="btn-ghost" type="button">Clear all</button>
+  </div>
+  <div id="history-list"></div>
+</aside>
+
+<div id="toast" role="status"></div>
+
+<!-- ── Templates ───────────────────────────────────────────── -->
+<template id="tpl-live-card">
+  <div class="live-card card" data-state="recording" aria-live="off">
+    <div class="live-head">
+      <span class="rec-dot" aria-hidden="true"></span>
+      <span class="rec-label">REC</span>
+      <span class="live-elapsed" aria-label="Elapsed">0.0s</span>
+      <span class="live-spacer"></span>
+      <button type="button" class="pill-btn live-clear" aria-label="Clear capture">Clear</button>
+      <button type="button" class="pill-btn danger live-stop" aria-label="Stop capture">Stop</button>
+    </div>
+    <div class="live-text" aria-live="off"></div>
+  </div>
+</template>
+
+<template id="tpl-capture-card">
+  <div class="capture-card card">
+    <div class="cap-head">
+      <div class="cap-title"></div>
+      <div class="cap-summary placeholder"></div>
+    </div>
+    <div class="cap-tabs" role="tablist">
+      <button type="button" class="cap-tab active" data-tab="llm" role="tab">Cleaned</button>
+      <button type="button" class="cap-tab" data-tab="raw" role="tab">Raw</button>
+    </div>
+    <textarea class="cap-text" spellcheck="false" aria-label="Capture text"></textarea>
+    <div class="cap-actions">
+      <button type="button" class="pill-btn cap-copy">Copy</button>
+      <button type="button" class="pill-btn cap-insert">Insert to chat</button>
+      <button type="button" class="pill-btn cap-resume" hidden>Resume</button>
+    </div>
+  </div>
+</template>
+
+<!-- Deployment defaults (dictation endpoint, agent model) injected by the
+     server so voice + chat work with no setup. Runs before the module. -->
+<script src="/portal-defaults.js"></script>
+
+<!-- Ambient background visualization (classic script; talks to the module via
+     window.analyser / window.micPeak / window.isRecording). -->
+<script>
+(function(){
+  var vc = document.getElementById('viz-canvas');
+  var gl = vc.getContext('webgl') || vc.getContext('experimental-webgl');
+  if(!gl) return;
+  function resize(){ vc.width = innerWidth; vc.height = innerHeight; gl.viewport(0,0,vc.width,vc.height); }
+  addEventListener('resize', resize); resize();
+
+  var vSrc = 'attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}';
+  var fSrc = `precision mediump float;
+uniform float uTime, uIntensity;
+uniform vec2 uRes;
+void main(){
+  vec2 uv=gl_FragCoord.xy/uRes;
+  float x=uv.x, yc=uv.y-0.5;
+  float h=uRes.y;
+  vec3 tot=vec3(0.0);
+  for(int i=0;i<5;i++){
+    float fi=float(i);
+    float spd=0.4+fi*0.13, ph=fi*1.7, yo=(fi-2.0)*0.015;
+    float amp=0.03+fi*0.005;
+    float w=sin(x*9.42+uTime*spd+ph)*amp
+           +sin(x*15.7+uTime*spd*0.6+ph*2.3)*amp*0.4
+           +sin(x*3.14+uTime*spd*0.25+ph*3.1)*amp*0.6;
+    float d=abs(yc-w-yo)*h;
+    float b=exp(-d*d*0.06)*0.7+exp(-d*d*0.003)*0.25;
+    vec3 c=i<2?vec3(.345,.651,1.):i<4?vec3(.737,.549,1.):vec3(.247,.725,.314);
+    tot+=c*b*uIntensity;
+  }
+  gl_FragColor=vec4(vec3(.043,.059,.078)+tot,1.0);
+}`;
+
+  function mk(s,t){ var x=gl.createShader(t); gl.shaderSource(x,s); gl.compileShader(x); return x; }
+  var prog = gl.createProgram();
+  gl.attachShader(prog, mk(vSrc, gl.VERTEX_SHADER));
+  gl.attachShader(prog, mk(fSrc, gl.FRAGMENT_SHADER));
+  gl.linkProgram(prog); gl.useProgram(prog);
+
+  var uTime = gl.getUniformLocation(prog,'uTime');
+  var uInt  = gl.getUniformLocation(prog,'uIntensity');
+  var uRes  = gl.getUniformLocation(prog,'uRes');
+
+  var buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+  var aP = gl.getAttribLocation(prog,'p');
+  gl.enableVertexAttribArray(aP);
+  gl.vertexAttribPointer(aP,2,gl.FLOAT,false,0,0);
+
+  var tdBuf = new Uint8Array(256);
+  var lastFrame = 0, smoothPeak = 0;
+  var reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function draw(now){
+    var rec = !!window.isRecording;
+    gl.uniform1f(uTime, now*0.001);
+    gl.uniform1f(uInt, rec ? 0.25 + smoothPeak*1.8 : 0.12);
+    gl.uniform2f(uRes, vc.width, vc.height);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+
+  if(reduced){ draw(0); return; }
+
+  function frame(now){
+    requestAnimationFrame(frame);
+    if(now - lastFrame < 20) return; // ~50fps
+    lastFrame = now;
+    if(window.analyser){
+      window.analyser.getByteTimeDomainData(tdBuf);
+      var pk = 0;
+      for(var j=0;j<256;j++) pk = Math.max(pk, Math.abs(tdBuf[j]-128));
+      window.micPeak = pk/128;
+    }
+    var mp = window.micPeak || 0;
+    smoothPeak += (mp - smoothPeak) * (mp > smoothPeak ? 0.5 : 0.08);
+    draw(now);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+<script type="module">
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+// Globals mirrored for the ambient viz.
+window.micPeak = 0; window.isRecording = false; window.analyser = null;
+
+// ── Constants ───────────────────────────────────────────────
+const CFG_KEY = 'pd-talk-config-v1';
+const HISTORY_KEY = 'portal_history_v1';
+const LLM_PROMPT_KEY = 'portal_llm_prompt_v1';
+const HISTORY_LIMIT = 100;
+const TAIL_FLUSH_MS = 500;
+const DEFAULT_LLM_PROMPT = "You are a transcription cleanup assistant. Fix grammar, punctuation, formatting. Keep meaning the same. Remove filler words. Output only cleaned text.";
+
+// ── Config (talk.html precedence, with the room-change fix) ──
+const SERVER_DEFAULTS = window.__PORTAL_DEFAULTS || {};
+const cfg = { url:'', model:'', room:'default', agentApi:'', agentHost:'', agentModel:'', agentKey:'',
+              ...SERVER_DEFAULTS, ...JSON.parse(localStorage.getItem(CFG_KEY) || '{}') };
+const urlQs = new URLSearchParams(location.search);
+if (urlQs.get('room')) cfg.room = urlQs.get('room');
+
+// ── State singletons ────────────────────────────────────────
+const chat = { ws:null, retry:0, typingEl:null };
+const cap = {
+  ws:null, isRecording:false, isProcessing:false,
+  lockedText:'', rawText:'', pendingText:'', fastTail:'',
+  recordingStartTime:0, sessionSavedToHistory:false, currentEntryId:null,
+  audioContext:null, scriptNode:null, mediaStream:null, liveCardEl:null, elapsedTimer:null,
+};
+const screens = { stream:null, timer:null, shots:[] };
+let serverUp = true;
+let dictCtl = null;
+
+// ── Utilities (ported from voice-agent) ─────────────────────
+function escHtml(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+const PAGE_LOAD_TS = performance.now();
+function ts(){
+  const ms = performance.now() - PAGE_LOAD_TS;
+  const totalSec = Math.floor(ms/1000);
+  const m = Math.floor(totalSec/60), s = totalSec % 60, mmm = Math.floor(ms % 1000);
+  const p2 = n => String(n).padStart(2,'0'), p3 = n => String(n).padStart(3,'0');
+  return `${p2(m)}:${p2(s)}.${p3(mmm)}`;
+}
+function fmtTs(t){
+  const d = new Date(t), p = n => String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function debugLog(src, evt, detail, ms){
+  const div = document.createElement('div');
+  div.className = 'debug-entry';
+  div.innerHTML = `<span class="debug-ts">${ts()}</span><span class="debug-src ${src}">${escHtml(src)}</span><span class="debug-msevt"><span class="debug-ms">${ms != null ? ms + 'ms' : ''}</span><span class="debug-evt">${escHtml(evt)}</span></span><span class="debug-detail">${escHtml(String(detail))}</span>`;
+  $('debug-log').prepend(div);
+}
+function showToast(msg, duration){
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), duration || 2000);
+}
+
+// Inline confirm: button morphs into [✓][×] (ported verbatim).
+let inlineConfirmActive = null;
+const ICON_TICK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+const ICON_X = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+function dismissInlineConfirm(){
+  if (!inlineConfirmActive) return;
+  const { wrap, original, parent } = inlineConfirmActive;
+  if (wrap.parentNode) parent.replaceChild(original, wrap);
+  document.removeEventListener('mousedown', inlineConfirmOutside, true);
+  document.removeEventListener('keydown', inlineConfirmKey);
+  inlineConfirmActive = null;
+}
+function inlineConfirmOutside(e){
+  if (inlineConfirmActive && !inlineConfirmActive.wrap.contains(e.target)) dismissInlineConfirm();
+}
+function inlineConfirmKey(e){
+  if (!inlineConfirmActive) return;
+  if (e.key === 'Escape'){ e.preventDefault(); dismissInlineConfirm(); }
+  else if (e.key === 'Enter'){ e.preventDefault(); const tick = inlineConfirmActive.wrap.querySelector('.inline-confirm-yes'); if (tick) tick.click(); }
+}
+function confirmInline(anchor, onYes, opts){
+  opts = opts || {};
+  dismissInlineConfirm();
+  const parent = anchor.parentNode;
+  const wrap = document.createElement('span');
+  wrap.className = 'inline-confirm';
+  const tick = anchor.cloneNode(false);
+  tick.removeAttribute('id'); tick.removeAttribute('onclick');
+  tick.classList.add('inline-confirm-yes'); tick.innerHTML = ICON_TICK;
+  tick.title = 'Confirm'; tick.setAttribute('aria-label','Confirm'); tick.style.visibility = 'visible';
+  const cancel = anchor.cloneNode(false);
+  cancel.removeAttribute('id'); cancel.removeAttribute('onclick');
+  cancel.classList.add('inline-confirm-no'); cancel.innerHTML = ICON_X;
+  cancel.title = 'Cancel'; cancel.setAttribute('aria-label','Cancel'); cancel.style.visibility = 'visible';
+  const tickSide = opts.tickSide || 'left';
+  if (tickSide === 'left'){ wrap.appendChild(tick); wrap.appendChild(cancel); }
+  else { wrap.appendChild(cancel); wrap.appendChild(tick); }
+  parent.replaceChild(wrap, anchor);
+  inlineConfirmActive = { wrap, original: anchor, parent };
+  tick.addEventListener('click', (e) => { e.stopPropagation(); dismissInlineConfirm(); onYes(); });
+  cancel.addEventListener('click', (e) => { e.stopPropagation(); dismissInlineConfirm(); });
+  setTimeout(() => {
+    document.addEventListener('mousedown', inlineConfirmOutside, true);
+    document.addEventListener('keydown', inlineConfirmKey);
+  }, 0);
+}
+
+// ── Thread rendering ────────────────────────────────────────
+const thread = $('thread');
+const input = $('input');
+function scrollThread(){ thread.scrollTop = thread.scrollHeight; }
+function updateEmptyState(){
+  const has = thread.querySelector('.msg, .note, .capture-card, #live-card');
+  $('empty-state').style.display = has ? 'none' : '';
+}
+function updateEmptyRoom(){ const er = $('empty-room'); if (er) er.textContent = '#' + cfg.room; }
+
+function add(role, text){
+  const el = document.createElement('div');
+  el.className = 'msg';
+  el.dataset.role = role;
+  el.textContent = text;
+  if (role === 'assistant'){
+    const btn = document.createElement('button');
+    btn.className = 'msg-copy'; btn.type = 'button'; btn.textContent = 'Copy';
+    btn.setAttribute('aria-label', 'Copy message');
+    btn.addEventListener('click', () => {
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied ✓';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      }).catch(() => {});
+    });
+    el.appendChild(btn);
+  }
+  thread.appendChild(el);
+  updateEmptyState();
+  scrollThread();
+  return el;
+}
+function note(text){
+  const el = document.createElement('div');
+  el.className = 'note';
+  el.textContent = text;
+  thread.appendChild(el);
+  updateEmptyState();
+  scrollThread();
+}
+function setTyping(on){
+  if (on && !chat.typingEl){
+    const el = document.createElement('div');
+    el.className = 'msg typing'; el.dataset.role = 'assistant';
+    el.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
+    thread.appendChild(el);
+    chat.typingEl = el;
+    updateEmptyState();
+    scrollThread();
+  }
+  if (!on && chat.typingEl){ chat.typingEl.remove(); chat.typingEl = null; }
+}
+
+// ── Chat WebSocket (ported from talk.html) ──────────────────
+function sendAgentConfig(){
+  if (!chat.ws || chat.ws.readyState !== WebSocket.OPEN) return;
+  chat.ws.send(JSON.stringify({ t:'config', api:cfg.agentApi, host:cfg.agentHost, model:cfg.agentModel, key:cfg.agentKey }));
+}
+function connect(){
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  chat.ws = new WebSocket(`${proto}://${location.host}/?intent=realtime&room=${encodeURIComponent(cfg.room)}`);
+  chat.ws.onopen = () => {
+    chat.retry = 0; $('conn').textContent = '';
+    debugLog('chat', 'ws', 'connected');
+    if (cfg.agentApi || cfg.agentHost || cfg.agentModel || cfg.agentKey) sendAgentConfig();
+  };
+  chat.ws.onclose = () => {
+    $('conn').textContent = 'reconnecting…';
+    debugLog('chat', 'ws', 'disconnected');
+    setTimeout(connect, Math.min(5000, 500 * 2 ** chat.retry++));
+  };
+  chat.ws.onmessage = (ev) => {
+    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    switch (msg.t){
+      case 'bridge':
+        $('bridge').dataset.connected = msg.connected ? 'true' : 'false';
+        $('bridge-label').textContent = msg.connected ? `console: ${(msg.tools || []).length} tools` : 'no console';
+        debugLog('chat', 'bridge', msg.connected ? `${(msg.tools || []).length} tools` : 'disconnected');
+        updateEmptyRoom();
+        break;
+      case 'chat_start': setTyping(true); break;
+      case 'tool': note(`⚙ ${msg.name} ${JSON.stringify(msg.input || {})}`); break;
+      case 'chat_final': setTyping(false); add('assistant', msg.text || '(empty reply)'); break;
+      case 'chat_err': setTyping(false); add('error', msg.e || 'error'); break;
+      case 'config_ok': $('agent-status').textContent = `endpoint: ${msg.api} · ${msg.host} · ${msg.model} · key ${msg.hasKey ? 'set' : 'none'}`; break;
+      case 'reset_ok': note('conversation reset'); break;
+      default: break;
+    }
+  };
+}
+function send(){
+  const text = input.value.trim();
+  if (!text || !chat.ws || chat.ws.readyState !== WebSocket.OPEN) return;
+  add('user', text);
+  chat.ws.send(JSON.stringify({ t:'chat', text }));
+  input.value = '';
+  input.style.height = 'auto';
+}
+$('send').addEventListener('click', send);
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(120, input.scrollHeight) + 'px';
+});
+
+// ── Composer dictation — Path B (ported from talk.html) ─────
+async function setupDictation(){
+  const micBtn = $('mic-dictate');
+  if (cfg.url){
+    const { attachDictation } = await import('./portal-dictation.js');
+    micBtn.hidden = false;
+    dictCtl = attachDictation(input, {
+      url: cfg.url,
+      model: cfg.model || undefined,
+      button: micBtn,
+      anchor: 'none',
+      onError: info => showToast(info.message),
+      onState: s => { const chip = $('dict-chip'); if (chip) chip.hidden = !(s === 'listening' || s === 'speaking'); },
+    });
+  } else {
+    micBtn.hidden = true;
+  }
+}
+
+// ── Live capture — Path A (ported from voice-agent) ─────────
+function renderLive(){
+  if (!cap.liveCardEl) return;
+  const el = cap.liveCardEl.querySelector('.live-text');
+  const parts = [];
+  if (cap.lockedText){
+    const paras = cap.lockedText.split(/\n\n+/).map(p => `<span class="w-done">${escHtml(p)}</span>`).join('<br><br>');
+    parts.push(paras);
+  }
+  const pTrim = cap.pendingText.trim();
+  if (pTrim) parts.push(`<span class="w-pending">${escHtml(pTrim)}</span>`);
+  const fTrim = cap.fastTail.trim();
+  if (fTrim) parts.push(`<span class="w-fast">${escHtml(fTrim)}</span>`);
+  el.innerHTML = parts.join(' ');
+  scrollThread();
+}
+
+async function startCapture(resumeEntry){
+  if (cap.isRecording || cap.isProcessing) return;
+
+  // Build + append the live card.
+  const frag = $('tpl-live-card').content.cloneNode(true);
+  const card = frag.querySelector('.live-card');
+  card.id = 'live-card';
+  card.dataset.state = 'recording';
+  thread.appendChild(card);
+  cap.liveCardEl = card;
+  updateEmptyState();
+  card.querySelector('.live-stop').addEventListener('click', stopCapture);
+  card.querySelector('.live-clear').addEventListener('click', clearCapture);
+
+  if (resumeEntry){
+    cap.lockedText = resumeEntry.text + '\n\n';
+    cap.rawText = resumeEntry.text + '\n\n';
+    cap.pendingText = ''; cap.fastTail = '';
+    if (resumeEntry.id){ cap.sessionSavedToHistory = true; cap.currentEntryId = resumeEntry.id; }
+    else { cap.sessionSavedToHistory = false; cap.currentEntryId = null; }
+  } else {
+    cap.lockedText = ''; cap.rawText = ''; cap.pendingText = ''; cap.fastTail = '';
+    cap.sessionSavedToHistory = false; cap.currentEntryId = null;
+  }
+  renderLive();
+
+  // Mic capture.
+  try {
+    cap.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: { sampleRate:16000, channelCount:1, echoCancellation:true } });
+  } catch (err){
+    debugLog('system', 'mic-error', err.message);
+    showToast('Microphone access denied — check browser permissions', 4000);
+    card.remove(); cap.liveCardEl = null; updateEmptyState();
+    return;
+  }
+
+  cap.audioContext = new AudioContext({ sampleRate:16000 });
+  const source = cap.audioContext.createMediaStreamSource(cap.mediaStream);
+  const analyser = cap.audioContext.createAnalyser();
+  analyser.fftSize = 256; analyser.smoothingTimeConstant = 0.8;
+  source.connect(analyser);
+  window.analyser = analyser;
+
+  // Dictation WS — bare host (no query string ⇒ server dispatches to Session).
+  const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+  cap.ws = new WebSocket(`${wsProto}://${location.host}`);
+  cap.ws.binaryType = 'arraybuffer';
+  cap.ws.onopen = () => {
+    debugLog('system', 'ws', 'capture connected');
+    cap.ws.send(JSON.stringify({
+      t: 'start',
+      cfg: {
+        fast_model: 'whisper',
+        quality_model: $('cfg-quality-model').value,
+        llm_model: 'llm-default',
+        llm_prompt: $('cfg-llm-prompt').value,
+      },
+      locked: cap.lockedText,
+    }));
+  };
+  cap.ws.onmessage = (e) => {
+    let msg; try { msg = JSON.parse(e.data); } catch { return; }
+    if (msg.t === 'state'){
+      cap.lockedText = msg.locked || '';
+      cap.rawText = msg.raw || '';
+      cap.pendingText = msg.pending || '';
+      cap.fastTail = msg.fast || '';
+      renderLive();
+    } else if (msg.t === 'log'){
+      debugLog(msg.src, msg.evt, msg.d, msg.ms);
+    } else if (msg.t === 'stopped'){
+      debugLog('system', 'done', 'Server processing complete');
+      if (cap.isProcessing) finalizeCapture();
+    }
+  };
+  cap.ws.onerror = () => {
+    debugLog('system', 'ws', 'WebSocket error');
+    showToast('Connection error — check server', 4000);
+    setServerStatus(false); probeServer(); scheduleProbe();
+  };
+  cap.ws.onclose = () => {
+    debugLog('system', 'ws', 'capture disconnected');
+    if (cap.isRecording) showToast('Server disconnected', 3000);
+    if (cap.isProcessing) finalizeCapture();
+  };
+
+  // PCM capture → stream as Int16. Guarded ONLY by ws.readyState (tail flush).
+  cap.scriptNode = cap.audioContext.createScriptProcessor(4096, 1, 1);
+  cap.scriptNode.onaudioprocess = (e) => {
+    if (!cap.ws || cap.ws.readyState !== WebSocket.OPEN) return;
+    const f32 = e.inputBuffer.getChannelData(0);
+    const i16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++){
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      i16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    cap.ws.send(i16.buffer);
+  };
+  source.connect(cap.scriptNode);
+  cap.scriptNode.connect(cap.audioContext.destination);
+
+  cap.isRecording = true;
+  cap.recordingStartTime = Date.now();
+  window.isRecording = true;
+  cap.elapsedTimer = setInterval(() => {
+    const el = cap.liveCardEl && cap.liveCardEl.querySelector('.live-elapsed');
+    if (el) el.textContent = ((Date.now() - cap.recordingStartTime) / 1000).toFixed(1) + 's';
+  }, 100);
+  updateButtons();
+  debugLog('system', 'start', `Recording (sampleRate=${cap.audioContext.sampleRate})`);
+}
+
+function stopCapture(){
+  if (!cap.isRecording) return;
+  cap.isRecording = false;
+  cap.isProcessing = true;
+  window.isRecording = false;
+  window.micPeak = 0;
+  if (cap.elapsedTimer){ clearInterval(cap.elapsedTimer); cap.elapsedTimer = null; }
+  if (cap.liveCardEl){
+    cap.liveCardEl.dataset.state = 'processing';
+    const lbl = cap.liveCardEl.querySelector('.rec-label');
+    if (lbl) lbl.textContent = 'Processing…';
+  }
+  updateButtons();
+  debugLog('system', 'stop', `Stopped at ${((Date.now() - cap.recordingStartTime) / 1000).toFixed(1)}s`);
+
+  setTimeout(() => {
+    if (cap.scriptNode){ cap.scriptNode.disconnect(); cap.scriptNode = null; }
+    if (cap.audioContext){ cap.audioContext.close().catch(() => {}); cap.audioContext = null; }
+    if (cap.mediaStream){ cap.mediaStream.getTracks().forEach(t => t.stop()); cap.mediaStream = null; }
+    window.analyser = null;
+    if (cap.ws && cap.ws.readyState === WebSocket.OPEN){
+      cap.ws.send(JSON.stringify({ t: 'stop' }));
+      // finalizeCapture() runs on the 'stopped' message (or onclose recovery).
+    } else {
+      finalizeCapture();
+    }
+  }, TAIL_FLUSH_MS);
+}
+
+function finalizeCapture(){
+  if (!cap.isProcessing) return;
+  cap.isProcessing = false;
+  copyCaptureText();
+  saveSessionToHistory();
+  finishLiveCard();
+  updateButtons();
+  const ws = cap.ws;
+  cap.ws = null;
+  setTimeout(() => { if (ws){ try { ws.close(); } catch {} } }, 500);
+}
+
+function copyCaptureText(){
+  const text = (cap.lockedText + ' ' + cap.pendingText).replace(/\s+/g, ' ').trim() || cap.fastTail;
+  if (!text) return;
+  navigator.clipboard.writeText(text).then(() => {
+    const preview = text.length > 80 ? text.slice(0, 80) + '...' : text;
+    showToast(`Copied ${text.length} chars: "${preview}"`, 4000);
+    debugLog('system', 'copy', `${text.length} chars`);
+  }).catch(() => {});
+}
+
+function clearCapture(){
+  cap.lockedText = ''; cap.rawText = ''; cap.pendingText = ''; cap.fastTail = '';
+  if (cap.isRecording && cap.ws && cap.ws.readyState === WebSocket.OPEN){
+    cap.ws.send(JSON.stringify({ t: 'clear' }));
+    cap.recordingStartTime = Date.now();
+  }
+  renderLive();
+  debugLog('system', 'clear', 'Cleared');
+}
+
+function finishLiveCard(){
+  const raw = (cap.rawText || cap.lockedText || '').trim();
+  const llm = (cap.lockedText || cap.rawText || '').trim();
+  const card = buildCaptureCard({ raw, llm, entryId: cap.currentEntryId, timestamp: Date.now() });
+  if (cap.liveCardEl){
+    thread.insertBefore(card, cap.liveCardEl);
+    cap.liveCardEl.remove();
+    cap.liveCardEl = null;
+  } else {
+    thread.appendChild(card);
+  }
+  markResumeCard();
+  updateEmptyState();
+  scrollThread();
+}
+
+// ── Capture message card (§1.3) ─────────────────────────────
+function buildCaptureCard(o){
+  const frag = $('tpl-capture-card').content.cloneNode(true);
+  const card = frag.querySelector('.capture-card');
+  card.dataset.raw = o.raw;
+  card.dataset.llm = o.llm;
+  if (o.entryId) card.dataset.entryId = o.entryId;
+  const startTab = o.llm ? 'llm' : 'raw';           // fall back to raw if cleaned is empty
+  card.dataset.activeTab = startTab;
+  const activeText = card.dataset[startTab] || '';
+  const ta = card.querySelector('.cap-text');
+  ta.value = activeText;
+  card.querySelector('.cap-title').textContent = `Capture · ${fmtTs(o.timestamp)} · ${activeText.length} chars`;
+  const sumEl = card.querySelector('.cap-summary');
+  sumEl.textContent = o.summary || '(summarizing…)';
+  sumEl.classList.toggle('placeholder', !o.summary);
+  card.querySelectorAll('.cap-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === startTab);
+    btn.addEventListener('click', () => setCaptureTab(card, btn.dataset.tab));
+  });
+  card.querySelector('.cap-copy').addEventListener('click', (e) => copyCaptureCard(card, e.currentTarget));
+  card.querySelector('.cap-insert').addEventListener('click', () => insertToChat(card));
+  card.querySelector('.cap-resume').addEventListener('click', () => resumeCapture(card));
+  ta.addEventListener('input', () => { card.dataset[card.dataset.activeTab] = ta.value; });
+  ta.addEventListener('blur', () => persistCardEdits(card));
+  return card;
+}
+function setCaptureTab(card, tab){
+  card.dataset.activeTab = tab;
+  card.querySelectorAll('.cap-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  card.querySelector('.cap-text').value = card.dataset[tab] || '';
+}
+function copyCaptureCard(card, btn){
+  const text = card.querySelector('.cap-text').value;
+  if (!text.trim()){ showToast('Nothing to copy'); return; }
+  navigator.clipboard.writeText(text).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => { btn.textContent = orig; }, 1200);
+  }).catch(() => {});
+}
+function insertToChat(card){
+  const text = card.querySelector('.cap-text').value;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  const caret = start + text.length;
+  input.focus();
+  try { input.setSelectionRange(caret, caret); } catch {}
+  input.style.height = 'auto';
+  input.style.height = Math.min(120, input.scrollHeight) + 'px';
+}
+function resumeCapture(card){
+  if (cap.isRecording || cap.isProcessing){ showToast('Stop the current capture first'); return; }
+  const seed = card.dataset.llm || card.dataset.raw || '';
+  startCapture({ text: seed, id: card.dataset.entryId || null });
+}
+function markResumeCard(){
+  const cards = thread.querySelectorAll('.capture-card');
+  cards.forEach((c, i) => { const r = c.querySelector('.cap-resume'); if (r) r.hidden = (i !== cards.length - 1); });
+}
+function persistCardEdits(card){
+  const id = card.dataset.entryId;
+  if (!id) return;
+  const next = (card.dataset.llm || card.dataset.raw || '').trim();
+  const h = loadHistory();
+  const e = h.find(x => x.id === id);
+  if (!e) return;
+  if (next && next !== e.text){ e.text = next; writeHistory(h); renderHistory(); }
+}
+
+// ── History (localStorage, ported) ──────────────────────────
+function loadHistory(){ try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch { return []; } }
+function writeHistory(h){ try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h)); } catch { showToast('Storage full — delete old entries', 3000); } }
+function saveSessionToHistory(){
+  if (cap.sessionSavedToHistory) return;
+  const text = (cap.lockedText + ' ' + cap.pendingText).replace(/\s+/g, ' ').trim() || cap.fastTail.trim();
+  if (!text || text.length < 5) return;
+  const h = loadHistory();
+  if (h[0] && h[0].text === text){ cap.sessionSavedToHistory = true; return; }
+  const entry = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), timestamp: Date.now(), text, summary: null };
+  h.unshift(entry);
+  if (h.length > HISTORY_LIMIT) h.length = HISTORY_LIMIT;
+  writeHistory(h);
+  cap.sessionSavedToHistory = true;
+  cap.currentEntryId = entry.id;
+  renderHistory();
+  debugLog('system', 'history', `Saved (${text.length} chars)`);
+  summarizeEntry(entry.id);
+}
+function renderHistory(){
+  const h = loadHistory();
+  const list = $('history-list'), count = $('history-count'), bar = $('history-actions-bar');
+  bar.style.display = h.length ? '' : 'none';
+  count.textContent = h.length ? `${h.length} entr${h.length === 1 ? 'y' : 'ies'}` : '';
+  list.innerHTML = '';
+  if (!h.length){
+    list.innerHTML = '<div class="history-empty">No previous transcripts yet.<br>Finish a capture to save it here.</div>';
+    return;
+  }
+  h.forEach(entry => {
+    const div = document.createElement('div');
+    div.className = 'history-item';
+    div.addEventListener('click', () => loadHistoryEntry(entry.id));
+    const dateStr = fmtTs(entry.timestamp);
+    const summaryHtml = entry.summary
+      ? `<div class="history-summary">${escHtml(entry.summary)}</div>`
+      : `<div class="history-summary placeholder">(summarizing…)</div>`;
+    const preview = entry.text.slice(0, 220) + (entry.text.length > 220 ? '…' : '');
+    div.innerHTML = `
+      <div class="history-head">
+        <span class="history-ts">${escHtml(dateStr)} · ${entry.text.length} chars</span>
+        <div class="history-row-actions">
+          <button class="icon-btn" title="Delete" aria-label="Delete entry" data-act="delete">&times;</button>
+        </div>
+      </div>
+      ${summaryHtml}
+      <div class="history-preview">${escHtml(preview)}</div>`;
+    div.querySelector('[data-act="delete"]').addEventListener('click', (e) => { e.stopPropagation(); deleteHistoryEntry(entry.id); });
+    list.appendChild(div);
+  });
+}
+function loadHistoryEntry(id){
+  if (cap.isRecording){ showToast('Stop capture first', 2000); return; }
+  const existing = thread.querySelector(`.capture-card[data-entry-id="${id}"]`);
+  if (existing){
+    closeHistory();
+    existing.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    showToast('Already in thread', 1500);
+    return;
+  }
+  const h = loadHistory();
+  const entry = h.find(e => e.id === id);
+  if (!entry) return;
+  const card = buildCaptureCard({ raw: entry.text, llm: entry.text, entryId: entry.id, timestamp: entry.timestamp, summary: entry.summary });
+  thread.appendChild(card);
+  markResumeCard();
+  updateEmptyState();
+  scrollThread();
+  closeHistory();
+  showToast(`Loaded ${entry.text.length} chars`, 1500);
+}
+function deleteHistoryEntry(id){ const h = loadHistory().filter(e => e.id !== id); writeHistory(h); renderHistory(); }
+function clearAllHistory(anchor){
+  const h = loadHistory();
+  if (!h.length) return;
+  confirmInline(anchor, () => { writeHistory([]); renderHistory(); }, { tickSide: 'left' });
+}
+function summarizeEntry(id){
+  const h = loadHistory();
+  const entry = h.find(e => e.id === id);
+  if (!entry) return;
+  const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+  let done = false;
+  const sws = new WebSocket(`${wsProto}://${location.host}`);
+  const finish = (summary, err) => {
+    if (done) return; done = true;
+    const h2 = loadHistory();
+    const e2 = h2.find(x => x.id === id);
+    if (e2){
+      if (err) e2.summary = `(failed: ${err})`;
+      else if (!summary || !summary.trim()) e2.summary = '(no summary)';
+      else e2.summary = summary.trim();
+      writeHistory(h2);
+      renderHistory();
+      updateCardSummary(id, e2.summary);
+    }
+    try { sws.close(); } catch {}
+  };
+  sws.onopen = () => { sws.send(JSON.stringify({ t: 'summarize', text: entry.text, cfg: { llm_model: 'llm-default' } })); };
+  sws.onmessage = (e) => { try { const msg = JSON.parse(e.data); if (msg.t === 'summary') finish(msg.s, msg.err); } catch {} };
+  sws.onerror = () => finish(null, 'connection');
+  sws.onclose = () => { if (!done) finish(null, 'closed'); };
+  setTimeout(() => { if (!done) finish(null, 'timeout'); }, 30000);
+}
+function updateCardSummary(id, summary){
+  thread.querySelectorAll(`.capture-card[data-entry-id="${id}"]`).forEach(card => {
+    const s = card.querySelector('.cap-summary');
+    if (s){ s.textContent = summary; s.classList.remove('placeholder'); }
+  });
+}
+
+// ── Screen share + PiP + screenshots (ported) ───────────────
+async function toggleScreenShare(){
+  if (!screens.stream){
+    try {
+      screens.stream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: 'always' }, audio: false });
+      $('screen-video').srcObject = screens.stream;
+      $('screen-pip').classList.add('visible');
+      $('btn-screen').classList.add('active');
+      debugLog('system', 'screen', 'Started');
+      const intSec = parseInt($('cfg-screenshot-interval').value) || 10;
+      screens.timer = setInterval(() => captureScreenshot(), intSec * 1000);
+      setTimeout(() => captureScreenshot(), 500);
+      screens.stream.getVideoTracks()[0].onended = () => stopScreenShare();
+    } catch (err){
+      debugLog('system', 'error', `Screen denied: ${err.message}`);
+    }
+  } else {
+    stopScreenShare();
+  }
+}
+function stopScreenShare(){
+  if (screens.stream){ screens.stream.getTracks().forEach(t => t.stop()); screens.stream = null; }
+  if (screens.timer){ clearInterval(screens.timer); screens.timer = null; }
+  $('screen-video').srcObject = null;
+  $('screen-pip').classList.remove('visible', 'maximized');
+  $('btn-screen').classList.remove('active');
+}
+function captureScreenshot(){
+  const video = $('screen-video');
+  if (!video.videoWidth) return;
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1, 1280 / video.videoWidth);
+  canvas.width = video.videoWidth * scale;
+  canvas.height = video.videoHeight * scale;
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+  const sizeKB = Math.round(dataUrl.length * 0.75 / 1024);
+  screens.shots.push({ dataUrl, sizeKB });
+  const strip = $('screenshot-strip');
+  const thumb = document.createElement('img');
+  thumb.src = dataUrl; thumb.title = `${sizeKB}KB`; thumb.alt = 'Screenshot';
+  strip.appendChild(thumb);
+  strip.scrollLeft = strip.scrollWidth;
+  $('screen-pip-label').textContent = `${screens.shots.length} captures`;
+  debugLog('system', 'snap', `${canvas.width}x${canvas.height} ${sizeKB}KB`);
+}
+
+// ── Health probe (ported) ───────────────────────────────────
+function setServerStatus(up){
+  if (up === serverUp) return;
+  serverUp = up;
+  document.body.classList.toggle('server-down', !up);
+  $('health').dataset.up = up ? 'true' : 'false';
+  $('health-label').textContent = up ? 'online' : 'offline';
+  updateButtons();
+  debugLog('system', 'health', up ? 'Server reachable' : 'Server unreachable');
+}
+const HEALTH_INTERVAL_UP = 15000, HEALTH_INTERVAL_DOWN = 3000;
+async function probeServer(){
+  try {
+    const res = await fetch('/_health?_=' + Date.now(), { cache: 'no-store' });
+    setServerStatus(res.ok);
+  } catch { setServerStatus(false); }
+}
+function scheduleProbe(){
+  clearTimeout(scheduleProbe._t);
+  scheduleProbe._t = setTimeout(async () => {
+    await probeServer();
+    scheduleProbe();
+  }, serverUp ? HEALTH_INTERVAL_UP : HEALTH_INTERVAL_DOWN);
+}
+
+// ── Capture button / gating ─────────────────────────────────
+function updateButtons(){
+  const btn = $('btn-capture');
+  // Disable when server is down — unless mid-recording (user must be able to stop).
+  btn.disabled = !serverUp && !cap.isRecording;
+  btn.classList.toggle('recording', cap.isRecording);
+  btn.classList.toggle('processing', cap.isProcessing);
+  btn.setAttribute('aria-label', cap.isRecording ? 'Stop live capture' : 'Start live capture');
+  btn.setAttribute('aria-pressed', cap.isRecording ? 'true' : 'false');
+}
+$('btn-capture').addEventListener('click', () => {
+  if (cap.isRecording) stopCapture();
+  else if (!cap.isProcessing) startCapture();
+});
+
+// ── Drawers ─────────────────────────────────────────────────
+function openSettings(tab){ $('settings-drawer').classList.add('open'); $('settings-overlay').hidden = false; showTab(tab || 'settings'); }
+function closeSettings(){ $('settings-drawer').classList.remove('open'); $('settings-overlay').hidden = true; }
+function toggleSettings(){ $('settings-drawer').classList.contains('open') ? closeSettings() : openSettings('settings'); }
+function openHistory(){ $('history-drawer').classList.add('open'); $('history-overlay').hidden = false; renderHistory(); }
+function closeHistory(){ $('history-drawer').classList.remove('open'); $('history-overlay').hidden = true; }
+function toggleHistory(){ $('history-drawer').classList.contains('open') ? closeHistory() : openHistory(); }
+function showTab(tab){
+  document.querySelectorAll('.drawer-tab').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
+  document.querySelectorAll('.tab-panel').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
+}
+$('btn-history').addEventListener('click', toggleHistory);
+$('btn-settings').addEventListener('click', toggleSettings);
+$('settings-overlay').addEventListener('click', closeSettings);
+$('history-overlay').addEventListener('click', closeHistory);
+$('close-settings').addEventListener('click', closeSettings);
+$('close-history').addEventListener('click', closeHistory);
+$('history-clear').addEventListener('click', (e) => clearAllHistory(e.currentTarget));
+document.querySelectorAll('.drawer-tab').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+$('screen-pip').addEventListener('click', () => $('screen-pip').classList.toggle('maximized'));
+
+// ── Settings fields + save ──────────────────────────────────
+$('cfg-room').value = cfg.room;
+$('cfg-agent-api').value = cfg.agentApi;
+$('cfg-agent-host').value = cfg.agentHost;
+$('cfg-agent-model').value = cfg.agentModel;
+$('cfg-agent-key').value = cfg.agentKey;
+$('cfg-url').value = cfg.url;
+$('cfg-model').value = cfg.model;
+$('cfg-llm-prompt').value = localStorage.getItem(LLM_PROMPT_KEY) || DEFAULT_LLM_PROMPT;
+$('cfg-llm-prompt').addEventListener('input', () => localStorage.setItem(LLM_PROMPT_KEY, $('cfg-llm-prompt').value));
+$('cfg-llm-prompt-reset').addEventListener('click', () => {
+  $('cfg-llm-prompt').value = DEFAULT_LLM_PROMPT;
+  localStorage.setItem(LLM_PROMPT_KEY, DEFAULT_LLM_PROMPT);
+});
+$('btn-reset-chat').addEventListener('click', () => {
+  if (chat.ws && chat.ws.readyState === WebSocket.OPEN) chat.ws.send(JSON.stringify({ t: 'reset' }));
+});
+$('cfg-save').addEventListener('click', async () => {
+  const oldRoom = cfg.room;            // capture BEFORE Object.assign (room-reload fix)
+  const prevUrl = cfg.url, prevModel = cfg.model;
+  Object.assign(cfg, {
+    url: $('cfg-url').value.trim(),
+    model: $('cfg-model').value.trim(),
+    room: $('cfg-room').value.trim() || 'default',
+    agentApi: $('cfg-agent-api').value,               // select — not trimmed
+    agentHost: $('cfg-agent-host').value.trim(),
+    agentModel: $('cfg-agent-model').value.trim(),
+    agentKey: $('cfg-agent-key').value.trim(),
+  });
+  localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
+  if (cfg.room !== oldRoom){ location.search = '?room=' + encodeURIComponent(cfg.room); return; }
+  sendAgentConfig();
+  if (cfg.url !== prevUrl || cfg.model !== prevModel){
+    if (dictCtl){ dictCtl.detach(); dictCtl = null; }
+    await setupDictation();
+  }
+  $('room-label').textContent = '#' + cfg.room;
+  showToast('Settings saved', 1500);
+});
+
+// ── Keyboard shortcuts ──────────────────────────────────────
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape'){
+    const pip = $('screen-pip');
+    if (pip.classList.contains('maximized')){ pip.classList.remove('maximized'); return; }
+    if ($('settings-drawer').classList.contains('open')){ closeSettings(); return; }
+    if ($('history-drawer').classList.contains('open')){ closeHistory(); return; }
+    return;
+  }
+  if (e.code === 'Space'){
+    const t = e.target;
+    const tag = t.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable) return;
+    if ($('settings-drawer').classList.contains('open') || $('history-drawer').classList.contains('open')) return;
+    if (inlineConfirmActive) return;
+    e.preventDefault();
+    if (cap.isRecording) stopCapture();
+    else if (!cap.isProcessing) startCapture();
+  }
+});
+
+// ── Feature-detect screen share ─────────────────────────────
+if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)){
+  $('btn-screen')?.remove();
+  $('tab-screen')?.remove();
+  $('panel-screen')?.remove();
+} else {
+  $('btn-screen').addEventListener('click', toggleScreenShare);
+}
+
+// ── Boot ────────────────────────────────────────────────────
+$('room-label').textContent = '#' + cfg.room;
+updateEmptyRoom();
+updateButtons();
+updateEmptyState();
+connect();
+probeServer().then(scheduleProbe);
+await setupDictation();
+debugLog('system', 'init', 'Ready. Space or ⬤ to capture.');
+</script>
+</body>
+</html>

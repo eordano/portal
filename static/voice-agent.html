@@ -1,0 +1,1561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Voice Agent</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --dim: #8b949e;
+    --accent: #58a6ff;
+    --red: #f85149;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --orange: #db6d28;
+    --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    height: 100dvh; /* dynamic viewport: respects mobile address bar */
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* Background viz */
+  #viz-canvas {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 0;
+  }
+
+  /* Main content (single centered column) */
+  .main {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+    position: relative;
+    z-index: 1;
+  }
+  .transcript-area {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    background: rgba(13, 17, 23, 0.82);
+    margin: 0;
+  }
+  .transcript-wrap {
+    width: 100%;
+    max-width: 800px;
+    margin: auto;
+    padding: 24px 32px;
+    font-size: 17px;
+    line-height: 1.9;
+    word-break: break-word;
+    text-align: center;
+  }
+  .transcript-wrap:empty::after {
+    content: 'Tap the mic to start';
+    color: var(--dim);
+    font-style: italic;
+    font-size: 14px;
+    animation: hint-fade 0.4s 12s forwards;
+  }
+  @media (min-width: 601px) {
+    .transcript-wrap:empty::after {
+      content: 'Press Space or tap the mic to start';
+    }
+  }
+  @keyframes hint-fade {
+    to { opacity: 0; }
+  }
+  /* Server-down overrides the placeholder hint and never fades. */
+  body.server-down .transcript-wrap:empty::after {
+    content: 'Server is down — check connection';
+    color: var(--red);
+    animation: none;
+    opacity: 1;
+  }
+
+  /* Text states — same colour/weight as final, only opacity/italic differ */
+  .w-done    { color: var(--text); font-weight: 400; }
+  .w-pending { color: rgba(230, 237, 243, 0.88); font-weight: 400; }
+  .w-fast    { color: rgba(230, 237, 243, 0.65); font-weight: 400; font-style: italic; }
+
+  /* Bottom bar: 3-col grid; side groups hug the mic so it stays centered */
+  .bottombar {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    flex-shrink: 0;
+    z-index: 10;
+    position: relative;
+    background: rgba(13, 17, 23, 0.88);
+    overflow: visible;
+  }
+  .bottom-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .bottom-group.left  { justify-self: end; }   /* hug the mic, not the edge */
+  .bottom-group.right { justify-self: start; }
+  .action-btn {
+    font-family: inherit;
+    font-size: 14px;
+    padding: 16px 24px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.15s;
+    font-weight: 500;
+    min-width: 90px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .action-btn:hover { border-color: var(--accent); background: #1c2333; }
+  .action-btn:active { transform: scale(0.96); }
+  .action-btn:disabled,
+  .action-btn[disabled] {
+    opacity: 0.4;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+  .action-btn.clear {
+    color: var(--dim);
+    visibility: hidden; /* shown by updateButtons() once there's final text */
+  }
+  .action-btn.icon-only {
+    min-width: 0;
+    padding: 16px;
+    gap: 0;
+  }
+  .mic-btn.primary {
+    border-color: var(--accent);
+    box-shadow: 0 0 12px rgba(88,166,255,0.4);
+  }
+  .action-btn.active { border-color: var(--accent); color: var(--accent); }
+  .action-btn svg { flex-shrink: 0; }
+
+  /* Mic area */
+  .mic-wrap {
+    position: relative;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mic-btn {
+    width: 62px; height: 62px;
+    border-radius: 50%;
+    border: 2px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.2s;
+    -webkit-tap-highlight-color: transparent;
+    position: relative;
+    z-index: 1;
+    padding: 0;
+    line-height: 1;
+  }
+  .mic-btn svg { display: block; }
+  @keyframes hourglass-spin {
+    0%   { transform: rotate(0deg); }
+    45%  { transform: rotate(0deg); }
+    55%  { transform: rotate(180deg); }
+    100% { transform: rotate(180deg); }
+  }
+  .mic-btn svg.hourglass { animation: hourglass-spin 2s ease-in-out infinite; }
+  .mic-btn:hover { border-color: var(--accent); transform: scale(1.05); }
+  .mic-btn:disabled,
+  .mic-btn[disabled] {
+    opacity: 0.4;
+    cursor: not-allowed;
+    border-color: var(--border);
+    box-shadow: none;
+  }
+  .mic-btn:disabled:hover,
+  .mic-btn[disabled]:hover {
+    transform: none;
+    border-color: var(--border);
+  }
+  .mic-btn.recording {
+    background: var(--red);
+    border-color: var(--red);
+    color: #fff;
+  }
+  .mic-elapsed {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 11px;
+    color: var(--dim);
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 0.15s;
+    font-variant-numeric: tabular-nums;
+  }
+  .mic-btn.recording ~ .mic-elapsed { opacity: 1; }
+
+  /* Corner icons */
+  .corner-btns {
+    position: fixed;
+    top: 10px;
+    display: flex;
+    gap: 4px;
+    z-index: 15;
+  }
+  .corner-btns.right { right: 10px; }
+  .corner-btns.left  { left: 10px; }
+  .icon-btn.lamp { color: var(--yellow); }
+  .icon-btn.lamp:hover { color: var(--yellow); border-color: var(--yellow); }
+  .icon-btn {
+    width: 32px; height: 32px;
+    display: flex; align-items: center; justify-content: center;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--dim);
+    cursor: pointer;
+    font-size: 14px;
+    transition: all 0.15s;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); }
+  .icon-btn.active { color: var(--accent); border-color: var(--accent); }
+
+  /* Floating screen preview */
+  .screen-pip {
+    position: fixed;
+    bottom: 110px; right: 16px;
+    width: 260px;
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    z-index: 50;
+    display: none;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.6);
+    cursor: pointer;
+    transition: all 0.3s ease;
+  }
+  .screen-pip.visible { display: block; }
+  .screen-pip.maximized {
+    top: 16px; left: 16px; right: 16px; bottom: 16px;
+    width: auto; border-radius: 14px; z-index: 95;
+  }
+  .screen-pip video { width: 100%; display: block; }
+  .screen-pip-label {
+    font-size: 10px; color: var(--dim);
+    padding: 4px 10px; text-align: center;
+    background: rgba(0,0,0,0.7);
+    position: absolute; bottom: 0; left: 0; right: 0;
+  }
+
+  /* Drawers */
+  .drawer-overlay {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,0.5);
+    z-index: 100; display: none;
+  }
+  .drawer-overlay.open { display: block; }
+  .drawer {
+    position: fixed; top: 0; right: 0;
+    width: 520px; height: 100%;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    z-index: 101;
+    transform: translateX(100%);
+    transition: transform 0.2s ease;
+    display: flex; flex-direction: column;
+    overflow-y: auto;
+  }
+  .drawer.open { transform: translateX(0); }
+  .drawer-header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--surface);
+  }
+  .drawer.left {
+    left: 0; right: auto;
+    border-left: none;
+    border-right: 1px solid var(--border);
+    transform: translateX(-100%);
+  }
+  .drawer.left.open { transform: translateX(0); }
+  .drawer-header {
+    padding: 16px; font-size: 14px; font-weight: 600;
+    border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .drawer-body { padding: 16px; flex: 1; overflow-y: auto; }
+
+  /* Drawer tabs (Settings / Log / Screen) */
+  .main-tabs {
+    display: flex;
+    border-bottom: 1px solid var(--border);
+  }
+  .main-tab {
+    flex: 1; padding: 10px 8px; font-size: 11px;
+    text-align: center; color: var(--dim);
+    cursor: pointer; border: none; background: none;
+    font-family: inherit;
+    border-bottom: 2px solid transparent;
+    text-transform: uppercase; letter-spacing: 0.3px;
+    font-weight: 600;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+  .main-tab:active { background: rgba(255,255,255,0.04); }
+  .main-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .main-tab-content { display: none; }
+  .main-tab-content.active { display: block; }
+  .cfg-group { margin-bottom: 16px; }
+  .cfg-group label {
+    display: block; font-size: 11px; color: var(--dim);
+    margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.3px;
+  }
+  .cfg-group select, .cfg-group input, .cfg-group textarea {
+    width: 100%; font-family: inherit; font-size: 12px;
+    padding: 6px 8px; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 4px; color: var(--text);
+  }
+  .cfg-group textarea { resize: vertical; min-height: 80px; line-height: 1.4; }
+
+  /* Debug log entries */
+  .debug-entry {
+    display: flex; gap: 6px;
+    border-bottom: 1px solid #21262d;
+    padding: 3px 0; font-size: 11px; line-height: 1.6;
+  }
+  .debug-ts { color: var(--dim); min-width: 72px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .debug-meta { display: contents; }  /* desktop: children flow inline */
+  .debug-src { min-width: 55px; font-weight: 600; flex-shrink: 0; }
+  .debug-src.fast { color: var(--green); }
+  .debug-src.quality { color: var(--accent); }
+  .debug-src.llm { color: var(--purple); }
+  .debug-src.system { color: var(--dim); }
+  /* Desktop: delay + evt share one column, delay first */
+  .debug-msevt {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 90px;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .debug-ms  { color: var(--orange); }
+  .debug-evt { color: var(--dim); }
+  .debug-detail { color: var(--text); flex: 1; word-break: break-word; }
+  .screenshot-strip {
+    display: flex; gap: 4px;
+    overflow-x: auto; padding: 4px 0;
+  }
+  .screenshot-strip img {
+    height: 50px; border-radius: 3px;
+    border: 1px solid var(--border);
+    cursor: pointer; opacity: 0.7;
+  }
+  .screenshot-strip img:hover { opacity: 1; }
+
+  /* Final side-by-side view */
+  .final-compare {
+    display: none;
+    width: 100%;
+    max-width: 1000px;
+    margin: auto;                    /* centered horizontally in the flex area */
+    padding: 24px 32px;
+    gap: 32px;
+    flex-direction: row;
+    align-items: stretch;
+    justify-content: center;
+  }
+  .final-compare.visible { display: flex; }
+  .final-col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+  .final-label {
+    font-size: 11px;
+    color: var(--dim);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    font-weight: 600;
+    text-align: center;
+  }
+  .final-compare textarea {
+    flex: 1;
+    font-family: inherit;
+    font-size: 17px;
+    line-height: 1.9;
+    color: var(--text);
+    background: transparent;
+    border: none;
+    outline: none;
+    resize: none;
+    min-height: 55vh;
+    padding: 10px 2px;
+    word-break: break-word;
+    width: 100%;
+    text-align: center;
+  }
+  .final-compare textarea:focus {
+    outline: none;
+    box-shadow: inset 0 -1px 0 0 rgba(139,148,158,0.25);
+  }
+  .final-copy { align-self: center; min-width: 110px; }
+  /* Mobile tabs (hidden on desktop) */
+  .final-tabs { display: none; }
+  @media (max-width: 700px) {
+    .final-compare {
+      flex-direction: column;
+      padding: 16px;
+      gap: 12px;
+    }
+    .final-tabs {
+      display: flex;
+      gap: 6px;
+      justify-content: center;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+    .final-tab {
+      font-family: inherit;
+      font-size: 11px;
+      padding: 6px 14px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--dim);
+      cursor: pointer;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      font-weight: 600;
+    }
+    .final-tab.active {
+      color: var(--text);
+      border-color: var(--border);
+      background: var(--surface);
+    }
+    .final-compare .final-col { display: none; }
+    .final-compare .final-col.active { display: flex; }
+    .final-compare .final-label { display: none; } /* tab header replaces label */
+    .final-compare textarea { min-height: 60vh; }
+  }
+
+  /* Inline confirm: button morphs into [✓][×], tick on anti-accident side */
+  .inline-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    animation: inline-confirm-in 0.12s ease-out;
+  }
+  @keyframes inline-confirm-in {
+    from { opacity: 0; transform: scale(0.96); }
+    to   { opacity: 1; transform: scale(1); }
+  }
+  .inline-confirm-yes {
+    color: var(--green) !important;
+    border-color: var(--green) !important;
+  }
+  .inline-confirm-yes:hover {
+    background: var(--green) !important;
+    color: #000 !important;
+  }
+  .inline-confirm-no {
+    color: var(--dim) !important;
+    border-color: var(--border) !important;
+    background: var(--surface) !important;
+  }
+  .inline-confirm-no:hover {
+    border-color: var(--dim) !important;
+    color: var(--text) !important;
+  }
+  .inline-confirm svg { display: block; }
+
+  .toast {
+    position: fixed; top: 16px; left: 50%;
+    transform: translateX(-50%) translateY(-60px);
+    background: var(--green); color: #000;
+    padding: 8px 20px; border-radius: 6px;
+    font-size: 13px; font-weight: 600;
+    opacity: 0; transition: all 0.3s; z-index: 200;
+    max-width: 80vw; text-align: center;
+    word-break: break-word;
+  }
+  .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
+
+  /* Mobile */
+  @media (max-width: 600px) {
+    .transcript-wrap {
+      padding: 12px 14px;
+      font-size: 16px;
+      line-height: 1.6;
+    }
+    .bottombar { gap: 4px; padding: 10px 8px; }
+    .bottom-group { gap: 4px; }
+    .action-btn { padding: 8px 10px; font-size: 12px; min-width: 0; border-radius: 8px; }
+    .action-btn.icon-only { padding: 8px; }
+    .mic-btn { width: 76px; height: 76px; }
+    .mic-btn svg { width: 28px; height: 28px; }
+    .final-copy { min-width: 90px; padding: 10px 14px; font-size: 13px; }
+    .screen-pip { width: 160px; bottom: 80px; right: 8px; }
+    .drawer { width: 100%; }
+    .corner-btns { top: 6px; }
+    .corner-btns.left { left: 6px; }
+    .corner-btns.right { right: 6px; }
+    .icon-btn { width: 30px; height: 30px; }
+    .mic-elapsed { font-size: 10px; bottom: calc(100% + 4px); }
+
+    /* Mobile log: 3 columns — ts | (src / evt / ms stacked) | detail */
+    .debug-entry {
+      display: grid;
+      grid-template-columns: auto auto 1fr;
+      align-items: start;
+      gap: 8px;
+    }
+    .debug-ts { min-width: 0; }
+    .debug-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 48px;
+    }
+    .debug-msevt {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+    /* Mobile stack order: src, evt, ms */
+    .debug-msevt .debug-ms  { order: 2; }
+    .debug-msevt .debug-evt { order: 1; }
+    .debug-src, .debug-evt, .debug-ms {
+      min-width: 0;
+      text-align: left;
+      font-size: 10px;
+      line-height: 1.3;
+    }
+    .debug-ms:empty { display: none; }
+  }
+
+  /* History drawer */
+  .history-actions-bar {
+    display: flex; gap: 6px; padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(0,0,0,0.15);
+  }
+  .history-actions-bar button {
+    font-family: inherit; font-size: 11px;
+    padding: 6px 10px; border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg); color: var(--dim);
+    cursor: pointer;
+  }
+  .history-actions-bar button:hover { color: var(--red); border-color: var(--red); }
+  .history-list { padding: 8px; overflow-y: auto; flex: 1; }
+  .history-empty {
+    padding: 24px 16px; text-align: center;
+    color: var(--dim); font-size: 12px; font-style: italic;
+  }
+  .history-item {
+    padding: 10px 12px; margin-bottom: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    cursor: pointer;
+    transition: border-color 0.15s;
+  }
+  .history-item:hover { border-color: var(--accent); }
+  .history-head {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 6px; margin-bottom: 6px;
+  }
+  .history-ts { font-size: 10px; color: var(--dim); }
+  .history-row-actions { display: flex; gap: 4px; }
+  .history-row-actions .icon-btn {
+    width: 24px; height: 24px; font-size: 12px;
+  }
+  .history-summary {
+    font-size: 12px; color: var(--text);
+    margin-bottom: 4px; line-height: 1.4;
+  }
+  .history-summary.placeholder { color: var(--dim); font-style: italic; }
+  .history-preview {
+    font-size: 11px; color: var(--dim);
+    line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+</style>
+</head>
+<body>
+<canvas id="viz-canvas"></canvas>
+
+<div class="corner-btns left">
+  <button class="icon-btn" onclick="toggleHistory()" title="Previous transcripts" aria-label="Previous transcripts"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 6 4.8 7.3 7.5 4.6"/><polyline points="3.5 12 4.8 13.3 7.5 10.6"/><polyline points="3.5 18 4.8 19.3 7.5 16.6"/><line x1="11" y1="6" x2="21" y2="6"/><line x1="11" y1="12" x2="21" y2="12"/><line x1="11" y1="18" x2="21" y2="18"/></svg></button>
+</div>
+<div class="corner-btns right">
+  <button class="icon-btn" onclick="toggleSettings()" title="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg></button>
+</div>
+
+<!-- ── Main: centered transcript ───────────────────────────── -->
+<div class="main">
+  <div class="transcript-area" id="transcript-area">
+    <div class="transcript-wrap" id="transcript"></div>
+    <div class="final-compare" id="final-compare">
+      <div class="final-tabs" id="final-tabs">
+        <button class="final-tab" data-col="raw" onclick="setFinalTab('raw')">Transcript</button>
+        <button class="final-tab active" data-col="llm" onclick="setFinalTab('llm')">LLM Rewrite</button>
+      </div>
+      <div class="final-col" data-col="raw">
+        <div class="final-label">Transcript</div>
+        <textarea id="final-raw" spellcheck="false"></textarea>
+        <button class="action-btn final-copy" onclick="copyFromCol('raw', this)">Copy</button>
+      </div>
+      <div class="final-col active" data-col="llm">
+        <div class="final-label">LLM Rewrite</div>
+        <textarea id="final-llm" spellcheck="false"></textarea>
+        <button class="action-btn final-copy" onclick="copyFromCol('llm', this)">Copy</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── Bottom Bar ──────────────────────────────────────────── -->
+<div class="bottombar">
+  <div class="bottom-group left">
+    <button class="action-btn clear icon-only" onclick="clearAll()" title="Clear" aria-label="Clear">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3l6 6"/><path d="M18 6l-9 9"/><path d="M9 15l-6 6h6l3-3"/><path d="M9 15l3 3"/></svg>
+    </button>
+  </div>
+  <div class="mic-wrap">
+    <button class="mic-btn" id="btn-mic" onclick="toggleRecording()" title="Space to toggle" aria-label="Start or stop recording"></button>
+    <span class="mic-elapsed" id="elapsed-time"></span>
+  </div>
+  <div class="bottom-group right">
+    <button class="action-btn icon-only" id="btn-screen" onclick="toggleScreenShare()" title="Share screen — capture periodic screenshots for context" aria-label="Share screen">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+    </button>
+  </div>
+</div>
+
+<!-- ── Screen PiP ─────────────────────────────────────────── -->
+<div class="screen-pip" id="screen-pip" onclick="toggleScreenMaximize()">
+  <video id="screen-video" autoplay muted playsinline></video>
+  <div class="screen-pip-label" id="screen-pip-label">Click to expand</div>
+</div>
+
+<!-- ── Settings + Log + Screen (single drawer) ────────────── -->
+<div class="drawer-overlay" id="settings-overlay" onclick="toggleSettings()"></div>
+<div class="drawer" id="settings-drawer">
+  <div class="drawer-header" style="padding: 0;">
+    <div class="main-tabs" style="flex:1;">
+      <button class="main-tab active" data-tab="settings" onclick="showMainTab('settings')">Settings</button>
+      <button class="main-tab" data-tab="log" onclick="showMainTab('log')">Log</button>
+      <button class="main-tab" data-tab="screen" onclick="showMainTab('screen')">Screen</button>
+    </div>
+    <button class="icon-btn" onclick="toggleSettings()" style="font-size:16px; margin-right:8px;" aria-label="Close">&times;</button>
+  </div>
+  <div class="drawer-body">
+    <div class="main-tab-content active" data-tab="settings">
+      <div class="cfg-group">
+        <label>Fast STT Model (fixed: big whisper)</label>
+        <select id="cfg-fast-model" disabled>
+          <option value="whisper">whisper (large-v3)</option>
+        </select>
+      </div>
+      <div class="cfg-group">
+        <label>Quality STT Model</label>
+        <select id="cfg-quality-model">
+          <option value="Systran/faster-whisper-large-v3">faster-whisper-large-v3</option>
+          <option value="stt-default">stt-default</option>
+          <option value="whisper-1">whisper-1</option>
+        </select>
+      </div>
+      <div class="cfg-group">
+        <label>Screenshot interval (sec)</label>
+        <input id="cfg-screenshot-interval" type="number" value="10" min="3" max="60" style="width:80px;">
+      </div>
+      <div class="cfg-group">
+        <label>LLM cleanup instructions</label>
+        <textarea id="cfg-llm-prompt" rows="5" placeholder="System prompt for transcription cleanup"></textarea>
+        <button onclick="resetLlmPrompt()" style="font-size:11px; margin-top:6px; padding:4px 10px; border:1px solid var(--border); border-radius:4px; background:var(--surface); color:var(--dim); cursor:pointer; font-family:inherit; transition:all 0.15s;" onmouseover="this.style.color='var(--text)';this.style.borderColor='var(--accent)'" onmouseout="this.style.color='var(--dim)';this.style.borderColor='var(--border)'">Reset to default</button>
+      </div>
+    </div>
+    <div class="main-tab-content" data-tab="log">
+      <div id="debug-tab-log"></div>
+    </div>
+    <div class="main-tab-content" data-tab="screen">
+      <div style="font-size:11px;color:var(--dim);margin-bottom:8px;">Captured screenshots:</div>
+      <div class="screenshot-strip" id="screenshot-strip"></div>
+    </div>
+  </div>
+</div>
+
+
+<!-- ── History (left drawer) ──────────────────────────────── -->
+<div class="drawer-overlay" id="history-overlay" onclick="toggleHistory()"></div>
+<div class="drawer left" id="history-drawer">
+  <div class="drawer-header">Previous Transcripts <button class="icon-btn" onclick="toggleHistory()" style="font-size:16px;">&times;</button></div>
+  <div class="history-actions-bar" id="history-actions-bar">
+    <button onclick="clearAllHistory(this)">Clear all</button>
+    <span style="flex:1"></span>
+    <span style="font-size:11px; color:var(--dim); align-self:center;" id="history-count"></span>
+  </div>
+  <div class="history-list" id="history-list"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// Icons (monochrome, currentColor)
+const ICON_MIC_IDLE = '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>';
+const ICON_MIC_STOP = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
+const ICON_MIC_PROC = '<svg class="hourglass" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h12"/><path d="M6 22h12"/><path d="M6 2v5a6 6 0 0 0 12 0V2"/><path d="M6 22v-5a6 6 0 0 1 12 0v5"/></svg>';
+
+// State
+let isRecording = false;
+let isProcessing = false;   // stop sent, waiting for server 'stopped' (hourglass)
+let recordingStartTime = null;
+let audioStream = null;
+let analyser = null;
+let audioContext = null;
+let scriptNode = null;
+let levelAnimFrame = null;
+
+let ws = null;              // WebSocket to server
+let lockedText = '';        // green: LLM finalized ("LLM Rewrite" column)
+let rawText = '';           // raw quality output, pre-LLM ("Transcript" column)
+let pendingText = '';       // gold: quality confirmed
+let fastTail = '';          // red: fast preview
+
+// Server reachability — probed on load and periodically. Mic disables when down.
+let serverUp = true;
+
+// Screen
+let screenStream = null;
+let screenshots = [];
+let screenshotInterval = null;
+
+// LLM cleanup prompt (persisted)
+const LLM_PROMPT_KEY = 'portal_llm_prompt_v1';
+const DEFAULT_LLM_PROMPT = "You are a transcription cleanup assistant. Fix grammar, punctuation, formatting. Keep meaning the same. Remove filler words. Output only cleaned text.";
+function loadLlmPrompt() {
+  const el = document.getElementById('cfg-llm-prompt');
+  if (!el) return;
+  el.value = localStorage.getItem(LLM_PROMPT_KEY) || DEFAULT_LLM_PROMPT;
+  el.addEventListener('input', () => {
+    localStorage.setItem(LLM_PROMPT_KEY, el.value);
+  });
+}
+function resetLlmPrompt() {
+  const el = document.getElementById('cfg-llm-prompt');
+  el.value = DEFAULT_LLM_PROMPT;
+  localStorage.setItem(LLM_PROMPT_KEY, DEFAULT_LLM_PROMPT);
+}
+document.addEventListener('DOMContentLoaded', loadLlmPrompt);
+
+// History
+const HISTORY_KEY = 'portal_history_v1';
+const HISTORY_LIMIT = 100;
+let sessionSavedToHistory = false;
+let currentEntryId = null;  // id of the history entry reflected in the final view (for edit sync)
+
+// Helpers
+function escHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+const PAGE_LOAD_TS = performance.now();
+function ts() {
+  // MM:ss.mmm since page load — more useful than wall-clock for session debugging
+  const ms = performance.now() - PAGE_LOAD_TS;
+  const totalSec = Math.floor(ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  const mmm = Math.floor(ms % 1000);
+  const p2 = n => String(n).padStart(2, '0');
+  const p3 = n => String(n).padStart(3, '0');
+  return `${p2(m)}:${p2(s)}.${p3(mmm)}`;
+}
+function fmtTs(t) {
+  const d = new Date(t);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} `
+       + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function elapsed() { return recordingStartTime ? (Date.now() - recordingStartTime) / 1000 : 0; }
+
+// Inline confirm: button morphs into [✓][×], tick on anti-accident side.
+// Outside-click / Escape cancels, Enter confirms.
+let inlineConfirmActive = null;  // { wrap, original, parent, restore }
+const ICON_TICK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+const ICON_X    = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+
+function dismissInlineConfirm() {
+  if (!inlineConfirmActive) return;
+  const { wrap, original, parent } = inlineConfirmActive;
+  if (wrap.parentNode) parent.replaceChild(original, wrap);
+  document.removeEventListener('mousedown', inlineConfirmOutside, true);
+  document.removeEventListener('keydown', inlineConfirmKey);
+  inlineConfirmActive = null;
+}
+function inlineConfirmOutside(e) {
+  if (inlineConfirmActive && !inlineConfirmActive.wrap.contains(e.target)) {
+    dismissInlineConfirm();
+  }
+}
+function inlineConfirmKey(e) {
+  if (!inlineConfirmActive) return;
+  if (e.key === 'Escape') { e.preventDefault(); dismissInlineConfirm(); }
+  else if (e.key === 'Enter') {
+    e.preventDefault();
+    const tick = inlineConfirmActive.wrap.querySelector('.inline-confirm-yes');
+    if (tick) tick.click();
+  }
+}
+
+/**
+ * Replace `anchor` in the DOM with [✓][×]. The cancel × takes the original
+ * position; the confirm ✓ appears on the side specified by opts.tickSide
+ * ('left' default — anti-accident for left-of-center buttons).
+ */
+function confirmInline(anchor, onYes, opts) {
+  opts = opts || {};
+  dismissInlineConfirm();
+
+  const parent = anchor.parentNode;
+  const wrap = document.createElement('span');
+  wrap.className = 'inline-confirm';
+
+  // Clone the anchor to inherit class/size; strip ids and inline handlers.
+  const tick = anchor.cloneNode(false);
+  tick.removeAttribute('id');
+  tick.removeAttribute('onclick');
+  tick.classList.add('inline-confirm-yes');
+  tick.innerHTML = ICON_TICK;
+  tick.title = 'Confirm';
+  tick.setAttribute('aria-label', 'Confirm');
+  tick.style.visibility = 'visible'; // override updateButtons hiding clear
+
+  const cancel = anchor.cloneNode(false);
+  cancel.removeAttribute('id');
+  cancel.removeAttribute('onclick');
+  cancel.classList.add('inline-confirm-no');
+  cancel.innerHTML = ICON_X;
+  cancel.title = 'Cancel';
+  cancel.setAttribute('aria-label', 'Cancel');
+  cancel.style.visibility = 'visible';
+
+  // Tick on the anti-accident side; cancel lands at the original position.
+  const tickSide = opts.tickSide || 'left';
+  if (tickSide === 'left') { wrap.appendChild(tick); wrap.appendChild(cancel); }
+  else                     { wrap.appendChild(cancel); wrap.appendChild(tick); }
+
+  parent.replaceChild(wrap, anchor);
+
+  inlineConfirmActive = { wrap, original: anchor, parent };
+
+  tick.addEventListener('click', (e) => {
+    e.stopPropagation();
+    dismissInlineConfirm();
+    onYes();
+  });
+  cancel.addEventListener('click', (e) => {
+    e.stopPropagation();
+    dismissInlineConfirm();
+  });
+
+  // Defer so the click that triggered us doesn't immediately dismiss.
+  setTimeout(() => {
+    document.addEventListener('mousedown', inlineConfirmOutside, true);
+    document.addEventListener('keydown', inlineConfirmKey);
+  }, 0);
+}
+
+function showToast(msg, duration) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), duration || 2000);
+}
+
+function debugLog(src, evt, detail, ms) {
+  const div = document.createElement('div');
+  div.className = 'debug-entry';
+  div.innerHTML = `<span class="debug-ts">${ts()}</span><span class="debug-meta"><span class="debug-src ${src}">${src}</span><span class="debug-msevt"><span class="debug-ms">${ms != null ? ms + 'ms' : ''}</span><span class="debug-evt">${evt}</span></span></span><span class="debug-detail">${escHtml(String(detail))}</span>`;
+  document.getElementById('debug-tab-log').prepend(div);
+}
+
+// UI toggles
+function openMainDrawer(tab) {
+  document.getElementById('settings-drawer').classList.add('open');
+  document.getElementById('settings-overlay').classList.add('open');
+  showMainTab(tab || 'settings');
+}
+function closeMainDrawer() {
+  document.getElementById('settings-drawer').classList.remove('open');
+  document.getElementById('settings-overlay').classList.remove('open');
+}
+function toggleSettings() {
+  const open = document.getElementById('settings-drawer').classList.contains('open');
+  if (open) closeMainDrawer();
+  else openMainDrawer('settings');
+}
+function showMainTab(tab) {
+  document.querySelectorAll('.main-tab').forEach(el =>
+    el.classList.toggle('active', el.dataset.tab === tab));
+  document.querySelectorAll('.main-tab-content').forEach(el =>
+    el.classList.toggle('active', el.dataset.tab === tab));
+}
+function toggleScreenMaximize() {
+  document.getElementById('screen-pip').classList.toggle('maximized');
+}
+function toggleHistory() {
+  const open = document.getElementById('history-drawer').classList.toggle('open');
+  document.getElementById('history-overlay').classList.toggle('open');
+  if (open) renderHistory();
+}
+
+// History (localStorage)
+function loadHistory() {
+  try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; }
+  catch (e) { return []; }
+}
+function writeHistory(h) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h)); }
+  catch (e) { showToast('Storage full — delete old entries', 3000); }
+}
+function saveSessionToHistory() {
+  if (sessionSavedToHistory) return;
+  const text = (lockedText + ' ' + pendingText).replace(/\s+/g, ' ').trim() || fastTail.trim();
+  if (!text || text.length < 5) return;
+  const h = loadHistory();
+  // Dedupe with last entry
+  if (h[0] && h[0].text === text) { sessionSavedToHistory = true; return; }
+  const entry = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    timestamp: Date.now(),
+    text: text,
+    summary: null,
+  };
+  h.unshift(entry);
+  if (h.length > HISTORY_LIMIT) h.length = HISTORY_LIMIT;
+  writeHistory(h);
+  sessionSavedToHistory = true;
+  currentEntryId = entry.id;
+  renderHistory();
+  debugLog('system', 'history', `Saved (${text.length} chars)`);
+  // Auto-summarize the freshly-saved entry
+  summarizeEntry(entry.id);
+}
+function renderHistory() {
+  const h = loadHistory();
+  const list = document.getElementById('history-list');
+  const count = document.getElementById('history-count');
+  const bar = document.getElementById('history-actions-bar');
+  bar.style.display = h.length ? '' : 'none';
+  count.textContent = h.length ? `${h.length} entr${h.length === 1 ? 'y' : 'ies'}` : '';
+  list.innerHTML = '';
+  if (!h.length) {
+    list.innerHTML = '<div class="history-empty">No previous transcripts yet.<br>Finish a recording to save it here.</div>';
+    return;
+  }
+  h.forEach(entry => {
+    const div = document.createElement('div');
+    div.className = 'history-item';
+    div.onclick = () => loadHistoryEntry(entry.id);
+    const dateStr = fmtTs(entry.timestamp);
+    const summaryHtml = entry.summary
+      ? `<div class="history-summary">${escHtml(entry.summary)}</div>`
+      : `<div class="history-summary placeholder">(summarizing…)</div>`;
+    const preview = entry.text.slice(0, 220) + (entry.text.length > 220 ? '…' : '');
+    div.innerHTML = `
+      <div class="history-head">
+        <span class="history-ts">${escHtml(dateStr)} · ${entry.text.length} chars</span>
+        <div class="history-row-actions">
+          <button class="icon-btn" title="Delete" data-act="delete">&times;</button>
+        </div>
+      </div>
+      ${summaryHtml}
+      <div class="history-preview">${escHtml(preview)}</div>
+    `;
+    div.querySelector('[data-act="delete"]').onclick = (e) => { e.stopPropagation(); deleteHistoryEntry(entry.id); };
+    list.appendChild(div);
+  });
+}
+function loadHistoryEntry(id) {
+  if (isRecording) { showToast('Stop recording first', 2000); return; }
+  const h = loadHistory();
+  const entry = h.find(e => e.id === id);
+  if (!entry) return;
+  // Non-destructive: current text was already auto-saved on stop.
+  lockedText = entry.text;
+  rawText = entry.text;
+  pendingText = '';
+  fastTail = '';
+  sessionSavedToHistory = true; // already in history
+  currentEntryId = entry.id;
+  showFinalCompare();           // loaded entries use the editable compare view
+  toggleHistory();
+  showToast(`Loaded ${entry.text.length} chars`, 1500);
+}
+function deleteHistoryEntry(id) {
+  const h = loadHistory().filter(e => e.id !== id);
+  writeHistory(h);
+  renderHistory();
+}
+function clearAllHistory(anchor) {
+  const h = loadHistory();
+  if (!h.length) return;
+  confirmInline(anchor,
+    () => { writeHistory([]); renderHistory(); },
+    { tickSide: 'left' });
+}
+function summarizeEntry(id) {
+  const h = loadHistory();
+  const entry = h.find(e => e.id === id);
+  if (!entry) return;
+  const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+  let done = false;
+  const sws = new WebSocket(`${wsProto}://${location.host}`);
+  const finish = (summary, err) => {
+    if (done) return; done = true;
+    const h2 = loadHistory();
+    const e2 = h2.find(x => x.id === id);
+    if (e2) {
+      if (err) e2.summary = `(failed: ${err})`;
+      else if (!summary || !summary.trim()) e2.summary = '(no summary)';
+      else e2.summary = summary.trim();
+      writeHistory(h2);
+      renderHistory();
+    }
+    try { sws.close(); } catch (_) {}
+  };
+  sws.onopen = () => {
+    sws.send(JSON.stringify({
+      t: 'summarize',
+      text: entry.text,
+      cfg: { llm_model: 'llm-default' }
+    }));
+  };
+  sws.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.t === 'summary') finish(msg.s, msg.err);
+    } catch (_) {}
+  };
+  sws.onerror = () => finish(null, 'connection');
+  sws.onclose = () => { if (!done) finish(null, 'closed'); };
+  setTimeout(() => { if (!done) finish(null, 'timeout'); }, 30000);
+}
+
+// Audio level meter
+let micPeak = 0;  // shared with viz for wave intensity
+function updateLevel() {
+  if (!isRecording) return;
+  document.getElementById('elapsed-time').textContent = elapsed().toFixed(1) + 's';
+  levelAnimFrame = requestAnimationFrame(updateLevel);
+}
+
+// Transcript rendering
+function renderTranscript() {
+  const el = document.getElementById('transcript');
+  // Emit one span per state rather than one per word — browsers reflow far
+  // less when we swap short HTML fragments, and the per-word wrapping was
+  // pure cost (no per-word styling actually used).
+  const parts = [];
+  if (lockedText) {
+    const paras = lockedText.split(/\n\n+/).map(p =>
+      `<span class="w-done">${escHtml(p)}</span>`).join('<br><br>');
+    parts.push(paras);
+  }
+  const pTrim = pendingText.trim();
+  if (pTrim) parts.push(`<span class="w-pending">${escHtml(pTrim)}</span>`);
+  const fTrim = fastTail.trim();
+  if (fTrim) parts.push(`<span class="w-fast">${escHtml(fTrim)}</span>`);
+  el.innerHTML = parts.join(' ');
+  const area = document.getElementById('transcript-area');
+  area.scrollTop = area.scrollHeight;
+  updateButtons();
+}
+
+function updateButtons() {
+  const hasText = !!(lockedText + pendingText + fastTail).trim();
+  const micBtn = document.getElementById('btn-mic');
+  micBtn.classList.toggle('primary', !hasText && !isRecording && serverUp);
+  // Disable mic when server is unreachable (but never mid-recording — let the
+  // user stop the in-flight session).
+  micBtn.disabled = !serverUp && !isRecording;
+  const clearBtn = document.querySelector('.action-btn.clear');
+  if (clearBtn) {
+    clearBtn.style.visibility = (hasText || isRecording) ? 'visible' : 'hidden';
+  }
+  updateCopyButtons();
+}
+
+function updateCopyButtons() {
+  document.querySelectorAll('.final-copy').forEach(btn => {
+    const col = btn.closest('.final-col').dataset.col;
+    const ta = document.getElementById(col === 'raw' ? 'final-raw' : 'final-llm');
+    btn.disabled = !ta.value.trim();
+  });
+}
+
+function showFinalCompare() {
+  const fc = document.getElementById('final-compare');
+  const tr = document.getElementById('transcript');
+  document.getElementById('final-raw').value = (rawText || lockedText || '').trim();
+  document.getElementById('final-llm').value = (lockedText || rawText || '').trim();
+  tr.style.display = 'none';
+  fc.classList.add('visible');
+  setFinalTab('llm'); // default to LLM Rewrite on mobile
+}
+
+// Final-view edits sync back into in-memory state + history entry.
+function syncFinalEdits() {
+  lockedText = document.getElementById('final-llm').value;
+  rawText    = document.getElementById('final-raw').value;
+}
+function persistFinalEdits() {
+  syncFinalEdits();
+  if (!currentEntryId) return;
+  const h = loadHistory();
+  const e = h.find(x => x.id === currentEntryId);
+  if (!e) return;
+  // Persist the richer version — prefer the LLM rewrite if it has content.
+  const next = (lockedText || rawText || '').trim();
+  if (next && next !== e.text) {
+    e.text = next;
+    writeHistory(h);
+    renderHistory();
+  }
+}
+function setFinalTab(col) {
+  document.querySelectorAll('.final-tab').forEach(b =>
+    b.classList.toggle('active', b.dataset.col === col));
+  document.querySelectorAll('.final-compare .final-col').forEach(c =>
+    c.classList.toggle('active', c.dataset.col === col));
+}
+function hideFinalCompare() {
+  const fc = document.getElementById('final-compare');
+  const tr = document.getElementById('transcript');
+  fc.classList.remove('visible');
+  tr.style.display = '';
+}
+
+// Recording (WebSocket streaming)
+async function toggleRecording() {
+  const btn = document.getElementById('btn-mic');
+
+  if (!isRecording) {
+    isRecording = true;
+    recordingStartTime = Date.now();
+    sessionSavedToHistory = false;
+    hideFinalCompare();
+    if (lockedText) lockedText += '\n\n'; // visual separator between sessions
+    if (rawText) rawText += '\n\n';
+    pendingText = ''; fastTail = '';
+    btn.classList.add('recording');
+    btn.innerHTML = ICON_MIC_STOP;
+    renderTranscript();
+
+    // Audio capture
+    try {
+      audioStream = await navigator.mediaDevices.getUserMedia({
+        audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true }
+      });
+    } catch (err) {
+      debugLog('system', 'error', `Mic denied: ${err.message}`);
+      showToast('Microphone access denied — check browser permissions', 4000);
+      isRecording = false;
+      btn.classList.remove('recording');
+      btn.innerHTML = ICON_MIC_IDLE;
+      return;
+    }
+
+    audioContext = new AudioContext({ sampleRate: 16000 });
+    const source = audioContext.createMediaStreamSource(audioStream);
+
+    analyser = audioContext.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.8;
+    source.connect(analyser);
+
+    // WebSocket
+    const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${wsProto}://${location.host}`);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      debugLog('system', 'ws', 'Connected to server');
+      ws.send(JSON.stringify({
+        t: 'start',
+        cfg: {
+          fast_model: document.getElementById('cfg-fast-model').value,
+          quality_model: document.getElementById('cfg-quality-model').value,
+          llm_model: 'llm-default',
+          llm_prompt: document.getElementById('cfg-llm-prompt').value
+        },
+        locked: lockedText
+      }));
+    };
+
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.t === 'state') {
+        lockedText = msg.locked || '';
+        rawText = msg.raw || '';
+        pendingText = msg.pending || '';
+        fastTail = msg.fast || '';
+        renderTranscript();
+      } else if (msg.t === 'log') {
+        debugLog(msg.src, msg.evt, msg.d, msg.ms);
+      } else if (msg.t === 'stopped') {
+        debugLog('system', 'done', 'Server processing complete');
+      }
+    };
+
+    ws.onerror = () => {
+      debugLog('system', 'ws', 'WebSocket error');
+      showToast('Connection error — check server', 4000);
+      setServerStatus(false);
+      probeServer();
+    };
+    ws.onclose = (e) => {
+      debugLog('system', 'ws', 'Disconnected');
+      if (isRecording) showToast('Server disconnected', 3000);
+      if (isProcessing) {
+        // never received 'stopped' — recover to idle state
+        isProcessing = false;
+        document.getElementById('btn-mic').innerHTML = ICON_MIC_IDLE;
+        saveSessionToHistory();
+        showFinalCompare();
+        updateButtons();
+      }
+    };
+
+    // PCM capture → stream as Int16 over WebSocket
+    scriptNode = audioContext.createScriptProcessor(4096, 1, 1);
+    scriptNode.onaudioprocess = (e) => {
+      // No isRecording gate: after stop we keep capture alive briefly to
+      // flush the trailing buffer (holds the last word). Stops via disconnect().
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const f32 = e.inputBuffer.getChannelData(0);
+      const i16 = new Int16Array(f32.length);
+      for (let i = 0; i < f32.length; i++) {
+        const s = Math.max(-1, Math.min(1, f32[i]));
+        i16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      ws.send(i16.buffer);
+    };
+    source.connect(scriptNode);
+    scriptNode.connect(audioContext.destination);
+
+    updateLevel();
+    debugLog('system', 'start', `Recording (sampleRate=${audioContext.sampleRate})`);
+
+  } else {
+    // Stop: flip UI immediately, hold capture ~500ms so the trailing buffer
+    // (the one with the last word) drains before teardown.
+    isRecording = false;
+    btn.classList.remove('recording');
+    btn.innerHTML = ICON_MIC_PROC;
+    isProcessing = true;
+    updateButtons();
+    document.getElementById('elapsed-time').textContent = elapsed().toFixed(1) + 's';
+    micPeak = 0;
+    if (levelAnimFrame) { cancelAnimationFrame(levelAnimFrame); levelAnimFrame = null; }
+
+    const TAIL_FLUSH_MS = 500;
+    setTimeout(() => {
+      if (scriptNode) { scriptNode.disconnect(); scriptNode = null; }
+      if (audioContext) { audioContext.close().catch(()=>{}); audioContext = null; }
+      if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); }
+      analyser = null;
+
+      // Copy what we have now, then wait for server to finalize
+      copyText();
+
+      // Tell server to do final processing
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ t: 'stop' }));
+        const origOnMsg = ws.onmessage;
+        ws.onmessage = (e) => {
+          origOnMsg(e);
+          const msg = JSON.parse(e.data);
+          if (msg.t === 'stopped') {
+            copyText();
+            btn.innerHTML = ICON_MIC_IDLE;
+            isProcessing = false;
+            saveSessionToHistory();
+            showFinalCompare();
+            updateButtons();
+            setTimeout(() => { if (ws) { ws.close(); ws = null; } }, 500);
+          }
+        };
+      } else {
+        btn.innerHTML = ICON_MIC_IDLE;
+        isProcessing = false;
+        saveSessionToHistory();
+        showFinalCompare();
+        updateButtons();
+      }
+    }, TAIL_FLUSH_MS);
+
+    debugLog('system', 'stop', `Stopped at ${elapsed().toFixed(1)}s`);
+  }
+}
+
+// Screen Share
+async function toggleScreenShare() {
+  if (!screenStream) {
+    try {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: 'always' }, audio: false });
+      document.getElementById('screen-video').srcObject = screenStream;
+      document.getElementById('screen-pip').classList.add('visible');
+      document.getElementById('btn-screen').classList.add('active');
+      debugLog('system', 'screen', 'Started');
+      const intSec = parseInt(document.getElementById('cfg-screenshot-interval').value) || 10;
+      screenshotInterval = setInterval(() => captureScreenshot(), intSec * 1000);
+      setTimeout(() => captureScreenshot(), 500);
+      screenStream.getVideoTracks()[0].onended = () => stopScreenShare();
+    } catch (err) {
+      debugLog('system', 'error', `Screen denied: ${err.message}`);
+    }
+  } else {
+    stopScreenShare();
+  }
+}
+
+function stopScreenShare() {
+  if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
+  if (screenshotInterval) { clearInterval(screenshotInterval); screenshotInterval = null; }
+  document.getElementById('screen-video').srcObject = null;
+  document.getElementById('screen-pip').classList.remove('visible');
+  document.getElementById('screen-pip').classList.remove('maximized');
+  document.getElementById('btn-screen').classList.remove('active');
+}
+
+function captureScreenshot() {
+  const video = document.getElementById('screen-video');
+  if (!video.videoWidth) return;
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1, 1280 / video.videoWidth);
+  canvas.width = video.videoWidth * scale;
+  canvas.height = video.videoHeight * scale;
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+  const sizeKB = Math.round(dataUrl.length * 0.75 / 1024);
+  screenshots.push({ dataUrl, sizeKB });
+  const strip = document.getElementById('screenshot-strip');
+  const thumb = document.createElement('img');
+  thumb.src = dataUrl;
+  thumb.title = `${sizeKB}KB`;
+  strip.appendChild(thumb);
+  strip.scrollLeft = strip.scrollWidth;
+  document.getElementById('screen-pip-label').textContent = `${screenshots.length} captures`;
+  debugLog('system', 'snap', `${canvas.width}x${canvas.height} ${sizeKB}KB`);
+}
+
+// Copy / Clear
+function copyText() {
+  const text = (lockedText + ' ' + pendingText).replace(/\s+/g, ' ').trim() || fastTail;
+  if (!text) { showToast('Nothing to copy'); return; }
+  navigator.clipboard.writeText(text).then(() => {
+    const preview = text.length > 80 ? text.slice(0, 80) + '...' : text;
+    showToast(`Copied ${text.length} chars: "${preview}"`, 4000);
+    debugLog('system', 'copy', `${text.length} chars`);
+  });
+}
+
+function clearAll() {
+  lockedText = ''; rawText = ''; pendingText = ''; fastTail = '';
+  screenshots = [];
+  sessionSavedToHistory = false;
+  currentEntryId = null;
+  hideFinalCompare();
+  document.getElementById('transcript').innerHTML = '';
+  document.getElementById('debug-tab-log').innerHTML = '';
+  document.getElementById('screenshot-strip').innerHTML = '';
+  if (!isRecording) document.getElementById('elapsed-time').textContent = '';
+  // While recording, also reset server-side state so the next chunk re-bases
+  if (isRecording && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ t: 'clear' }));
+    recordingStartTime = Date.now();
+  }
+  renderTranscript();
+  updateButtons();
+  debugLog('system', 'clear', 'Cleared');
+}
+
+function copyFromCol(col, btn) {
+  const text = document.getElementById(col === 'raw' ? 'final-raw' : 'final-llm').value.trim();
+  if (!text) { showToast('Nothing to copy'); return; }
+  navigator.clipboard.writeText(text).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied';
+    btn.classList.add('active');
+    setTimeout(() => { btn.textContent = orig; btn.classList.remove('active'); }, 1200);
+    debugLog('system', 'copy', `${col} ${text.length} chars`);
+  });
+}
+
+// Keyboard
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.contentEditable === 'true') return;
+  if (e.code === 'Space') { e.preventDefault(); toggleRecording(); }
+  if (e.code === 'Escape') document.getElementById('screen-pip').classList.remove('maximized');
+});
+
+// Background Visualization (WebGL)
+(function() {
+  const vc = document.getElementById('viz-canvas');
+  const gl = vc.getContext('webgl') || vc.getContext('experimental-webgl');
+  if (!gl) return;
+
+  function resize() { vc.width = innerWidth; vc.height = innerHeight; gl.viewport(0, 0, vc.width, vc.height); }
+  addEventListener('resize', resize); resize();
+
+  // Everything runs in the fragment shader — one fullscreen triangle, zero buffer uploads per frame
+  const vSrc = 'attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}';
+  const fSrc = `precision mediump float;
+uniform float uTime, uIntensity;
+uniform vec2 uRes;
+void main(){
+  vec2 uv=gl_FragCoord.xy/uRes;
+  float x=uv.x, yc=uv.y-0.5;
+  float h=uRes.y;
+  vec3 tot=vec3(0.0);
+  for(int i=0;i<5;i++){
+    float fi=float(i);
+    float spd=0.4+fi*0.13, ph=fi*1.7, yo=(fi-2.0)*0.015;
+    float amp=0.03+fi*0.005;
+    float w=sin(x*9.42+uTime*spd+ph)*amp
+           +sin(x*15.7+uTime*spd*0.6+ph*2.3)*amp*0.4
+           +sin(x*3.14+uTime*spd*0.25+ph*3.1)*amp*0.6;
+    float d=abs(yc-w-yo)*h;
+    float b=exp(-d*d*0.06)*0.7+exp(-d*d*0.003)*0.25;
+    vec3 c=i<2?vec3(.345,.651,1.):i<4?vec3(.737,.549,1.):vec3(.247,.725,.314);
+    tot+=c*b*uIntensity;
+  }
+  gl_FragColor=vec4(vec3(.051,.067,.09)+tot,1.0);
+}`;
+
+  function mk(s,t){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);return x;}
+  const prog=gl.createProgram();
+  gl.attachShader(prog,mk(vSrc,gl.VERTEX_SHADER));
+  gl.attachShader(prog,mk(fSrc,gl.FRAGMENT_SHADER));
+  gl.linkProgram(prog); gl.useProgram(prog);
+
+  const uTime=gl.getUniformLocation(prog,'uTime');
+  const uInt=gl.getUniformLocation(prog,'uIntensity');
+  const uRes=gl.getUniformLocation(prog,'uRes');
+
+  // Single fullscreen triangle — uploaded once, never changes
+  const buf=gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const aP=gl.getAttribLocation(prog,'p');
+  gl.enableVertexAttribArray(aP);
+  gl.vertexAttribPointer(aP,2,gl.FLOAT,false,0,0);
+
+  const tdBuf=new Uint8Array(256);
+  let lastFrame=0, smoothPeak=0;
+
+  function frame(now){
+    requestAnimationFrame(frame);
+    const interval=20; // 50fps
+    if(now-lastFrame<interval)return;
+    lastFrame=now;
+
+    // Read mic peak (only JS work per frame)
+    if(analyser){
+      analyser.getByteTimeDomainData(tdBuf);
+      let pk=0;
+      for(let j=0;j<256;j++) pk=Math.max(pk,Math.abs(tdBuf[j]-128));
+      micPeak=pk/128;
+    }
+    smoothPeak+=(micPeak-smoothPeak)*(micPeak>smoothPeak?0.5:0.08);
+
+    gl.uniform1f(uTime,now*0.001);
+    gl.uniform1f(uInt,isRecording?0.3+smoothPeak*2.2:0.2);
+    gl.uniform2f(uRes,vc.width,vc.height);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+  requestAnimationFrame(frame);
+})();
+
+document.getElementById('btn-mic').innerHTML = ICON_MIC_IDLE;
+
+// Wire final-view textarea edits back into in-memory state + history
+['final-raw', 'final-llm'].forEach(id => {
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => { syncFinalEdits(); updateCopyButtons(); });
+  el.addEventListener('blur', persistFinalEdits);
+});
+
+// Server reachability probe — HEAD request on the page itself. If it fails
+// (offline, server crashed, network blip) we mark the server down, disable
+// the mic, and replace the centered hint with a "server is down" notice.
+function setServerStatus(up) {
+  if (up === serverUp) return;
+  serverUp = up;
+  document.body.classList.toggle('server-down', !up);
+  updateButtons();
+  debugLog('system', 'health', up ? 'Server reachable' : 'Server unreachable');
+}
+async function probeServer() {
+  try {
+    const res = await fetch('/_health?_=' + Date.now(), { cache: 'no-store' });
+    setServerStatus(res.ok);
+  } catch (_) {
+    setServerStatus(false);
+  }
+}
+// Probe quickly while down (recover fast); slower while up (just keep tabs).
+(function probeLoop() {
+  probeServer().finally(() =>
+    setTimeout(probeLoop, serverUp ? 15000 : 3000));
+})();
+
+// Feature-detect screen share (viewport-independent).
+const HAS_DISPLAY_MEDIA = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+if (!HAS_DISPLAY_MEDIA) {
+  document.getElementById('btn-screen')?.remove();
+  document.querySelector('.main-tab[data-tab="screen"]')?.remove();
+  document.querySelector('.main-tab-content[data-tab="screen"]')?.remove();
+}
+
+updateButtons();
+debugLog('system', 'init', 'Ready. Press Space or mic to start.');
+</script>
+</body>
+</html>
