@@ -1,0 +1,1016 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Portal · Read</title>
+<script src="/portal-defaults.js"></script>
+<style>
+  :root{
+    --bg:#161518; --canvas:#0D0C0E; --card:#1D1C21; --card-deep:#0D0C0F;
+    --line:rgba(255,255,255,0.08); --line-strong:rgba(255,255,255,0.14);
+    --text:#FCFCFC; --soft:#CFCDD4; --mid:#A29DAA; --muted:#736E7D;
+    --ruby:#FF2D55; --ruby-soft:#FF859C; --ruby-dim:rgba(255,45,85,0.14);
+    --ruby-line:rgba(255,45,85,0.5); --green:#30CD00;
+    --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+  }
+  *{ box-sizing:border-box; margin:0; padding:0; }
+  html,body{ height:100%; }
+  body{
+    height:100dvh; overflow:hidden; background:var(--bg); color:var(--text);
+    font-family:'Inter UI',Inter,-apple-system,system-ui,'Segoe UI',sans-serif;
+    font-size:14px; -webkit-tap-highlight-color:transparent;
+  }
+  a{ color:var(--ruby-soft); text-decoration:none; }
+  textarea:focus{ outline:none; }
+  #app{ height:100dvh; display:flex; flex-direction:column; overflow:hidden; }
+
+  #hdr{
+    height:56px; flex:none; display:flex; align-items:center; gap:12px;
+    padding:0 20px; border-bottom:1px solid var(--line);
+  }
+  #hdr .brand{ font-weight:700; font-size:16px; }
+  #hdr .crumb{ color:var(--muted); font-size:16px; }
+  #hdr .back{
+    color:var(--muted); font-size:13px; font-weight:600; cursor:pointer;
+  }
+  #hdr .back:hover{ color:var(--text); }
+  #tabs{
+    display:flex; gap:2px; background:rgba(255,255,255,0.06);
+    border-radius:12px; padding:3px; margin-left:8px;
+  }
+  #tabs span{
+    display:inline-flex; align-items:center; height:26px; padding:0 14px;
+    border-radius:10px; font-weight:700; font-size:12px; cursor:pointer; color:var(--mid);
+  }
+  #tabs span.on{ background:var(--ruby); color:#fff; }
+  .chip{
+    display:inline-flex; align-items:center; justify-content:center; gap:6px;
+    height:22px; border-radius:9999px; font-size:10px; font-weight:700;
+    letter-spacing:0.06em; padding:0 10px;
+    background:rgba(255,255,255,0.06); border:1px solid var(--line-strong); color:var(--mid);
+  }
+  .chip.ruby{ background:var(--ruby-dim); border-color:var(--ruby-line); color:var(--ruby-soft); }
+  .chip.green{ background:rgba(48,205,0,0.16); border-color:rgba(48,205,0,0.5); color:var(--green); }
+  #editable-badge{ height:26px; padding:0 12px; font-size:11px; }
+  #saved-counter{
+    display:inline-flex; align-items:center; height:26px; padding:0 12px;
+    border-radius:9999px; background:rgba(255,255,255,0.08); color:var(--mid);
+    font:600 11px var(--mono);
+  }
+  .spacer{ flex:1; }
+  .btn{
+    display:inline-flex; align-items:center; gap:6px; height:30px; padding:0 16px;
+    border-radius:12px; background:rgba(255,255,255,0.08); color:#ECEBED;
+    font-weight:600; font-size:12px; cursor:pointer; border:0;
+    transition:background 150ms ease-out;
+  }
+  .btn:hover{ background:rgba(255,255,255,0.14); }
+  .btn.primary{
+    background:var(--ruby); color:#fff; font-weight:700;
+    box-shadow:0 0 24px rgba(255,45,85,0.3);
+  }
+  .btn.primary:hover{ background:#FF4B6E; }
+  .btn.primary.busy{ background:rgba(255,45,85,0.5); }
+  .btn.mic.rec{
+    background:var(--ruby); color:#fff; box-shadow:0 0 24px rgba(255,45,85,0.45);
+  }
+
+  .view{ flex:1; min-height:0; display:none; }
+  body[data-view="library"] #view-library{ display:block; overflow-y:auto; }
+  body[data-view="read"]    #view-read{ display:flex; }
+  body[data-view="review"]  #view-review{ display:flex; flex-direction:column; }
+  body[data-view="library"] .doc-only{ display:none !important; }
+
+  #view-library{ padding:32px 40px; position:relative; }
+  #lib-inner{ max-width:1140px; margin:0 auto; display:flex; flex-direction:column; gap:20px; }
+  #lib-inner h1{ font-size:22px; font-weight:700; }
+  #lib-grid{ display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:20px; }
+  .doc-card{
+    background:var(--card); border:1px solid rgba(255,255,255,0.10);
+    border-radius:12px; overflow:hidden; cursor:pointer;
+    transition:border-color 150ms ease-out;
+  }
+  .doc-card:hover{ border-color:rgba(255,255,255,0.28); }
+  .doc-card.live{ border-color:rgba(255,45,85,0.45); }
+  .doc-thumb{ height:130px; background-size:cover; background-position:center 20%; }
+  .doc-body{ padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
+  .doc-row{ display:flex; align-items:center; gap:8px; }
+  .doc-name{
+    font-weight:600; font-size:14px; flex:1;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  }
+  .doc-prog{ height:4px; border-radius:9999px; background:rgba(255,255,255,0.08); overflow:hidden; }
+  .doc-prog > div{ height:100%; background:var(--green); }
+  .doc-meta{ font:600 10px var(--mono); color:var(--muted); }
+  #lib-drop{
+    position:absolute; inset:12px; z-index:5; border:2px dashed var(--ruby);
+    border-radius:16px; background:rgba(255,45,85,0.08); display:none;
+    align-items:center; justify-content:center; pointer-events:none;
+  }
+  #lib-drop span{ font-size:16px; font-weight:700; color:var(--ruby-soft); }
+  body.dragging #lib-drop{ display:flex; }
+  #lib-empty{
+    border:1.5px dashed var(--line-strong); border-radius:16px; padding:48px 24px;
+    display:flex; flex-direction:column; align-items:center; gap:10px; text-align:center;
+    cursor:pointer; transition:border-color 150ms ease-out;
+  }
+  #lib-empty:hover{ border-color:var(--ruby); }
+  #lib-empty .big{ font-size:16px; font-weight:700; }
+  #lib-empty .hint{ color:var(--muted); font-size:13px; }
+
+  #view-read{ flex-direction:row; }
+  #stage{
+    flex:1; min-width:0; background:var(--canvas);
+    display:flex; align-items:center; justify-content:center; padding:24px;
+  }
+  #frame{ position:relative; height:100%; max-width:100%; }
+  #page-img{ width:100%; height:100%; display:block; border-radius:8px; object-fit:contain; }
+  .region{
+    position:absolute; border-radius:6px; cursor:pointer; overflow:visible;
+    border:1px solid rgba(255,255,255,0.28);
+    transition:background 150ms ease-out, border-color 150ms ease-out;
+  }
+  .region:hover{ background:rgba(255,255,255,0.10); }
+  .region.saved{ border-color:rgba(48,205,0,0.55); }
+  .region.active{
+    border:2px solid var(--ruby); box-shadow:0 0 24px rgba(255,45,85,0.35);
+    background:transparent;
+  }
+  .region .tick{
+    position:absolute; top:6px; right:6px; width:16px; height:16px;
+    border-radius:9999px; background:var(--green); color:#fff;
+    display:inline-flex; align-items:center; justify-content:center;
+    font-size:10px; font-weight:700;
+  }
+  #crop-pop{
+    position:absolute; z-index:6; background:var(--card);
+    border:1px solid var(--line-strong); border-radius:10px; padding:8px;
+    box-shadow:0 12px 32px rgba(0,0,0,0.5); pointer-events:none; display:none;
+  }
+  #crop-pop .lbl{ font:600 10px var(--mono); color:var(--muted); margin-bottom:6px; }
+  #crop-pop .img{ border-radius:6px; background-repeat:no-repeat; }
+  #editor{
+    position:absolute; z-index:10; background:var(--card);
+    border:1.5px solid var(--ruby); border-radius:12px; padding:12px;
+    display:none; flex-direction:column; gap:10px;
+    box-shadow:0 24px 64px rgba(0,0,0,0.55);
+  }
+  #editor .top{ display:flex; align-items:center; gap:8px; }
+  #editor .rlabel{ font:700 10px var(--mono); color:var(--ruby); letter-spacing:0.06em; }
+  #editor .blabel{ font:600 10px var(--mono); color:var(--muted); }
+  #editor textarea{
+    width:100%; background:rgba(255,255,255,0.05); border:1px solid var(--ruby-line);
+    border-radius:8px; color:var(--text); font-family:inherit; font-size:13px;
+    line-height:1.6; padding:10px 12px; resize:vertical;
+  }
+  #editor .bottom{ display:flex; align-items:center; gap:10px; }
+  #editor .hint{ font:600 10px var(--mono); color:var(--muted); }
+  .saved-flag{
+    display:none; align-items:center; gap:5px; color:var(--green);
+    font-size:11px; font-weight:700;
+  }
+  .saved-flag .dot{
+    width:13px; height:13px; border-radius:9999px; background:var(--green); color:#fff;
+    display:inline-flex; align-items:center; justify-content:center; font-size:8px;
+  }
+  .saved-flag.on{ display:inline-flex; }
+
+  #pane{
+    width:400px; flex:none; border-left:1px solid var(--line);
+    display:flex; flex-direction:column; min-width:0;
+  }
+  #pane .head{
+    display:flex; align-items:baseline; gap:10px; padding:16px 18px 10px; flex:none;
+  }
+  #pane .head .t{ font-size:11px; font-weight:700; letter-spacing:0.08em; color:var(--mid); }
+  #pane .head .m{ font:600 11px var(--mono); color:var(--muted); }
+  #pane .head .copy{ font-size:12px; font-weight:600; color:var(--mid); cursor:pointer; }
+  #pane .head .copy:hover{ color:var(--text); }
+  #pane-list{
+    flex:1; overflow-y:auto; padding:0 18px 18px;
+    display:flex; flex-direction:column; gap:6px;
+  }
+  .prow{
+    display:flex; gap:8px; padding:8px 10px; border-radius:8px; cursor:pointer;
+    color:var(--soft); border:1px solid transparent;
+    transition:background 150ms ease-out; font-size:13px; line-height:1.6;
+  }
+  .prow:hover{ background:rgba(255,255,255,0.05); }
+  .prow.saved{ color:#8F8A97; }
+  .prow.active{
+    color:var(--text); border-color:rgba(255,45,85,0.6); background:rgba(255,45,85,0.08);
+  }
+  .prow .tick{ color:var(--green); font-size:11px; flex:none; margin-top:3px; }
+  .prow .txt{ flex:1; }
+
+  #review-head{
+    flex:none; display:grid; grid-template-columns:44px 200px 1fr 1fr 110px;
+    gap:16px; padding:10px 20px; border-bottom:1px solid var(--line);
+  }
+  #review-head span{
+    font-size:10px; font-weight:700; letter-spacing:0.08em; color:var(--muted);
+  }
+  #review-list{ flex:1; overflow-y:auto; }
+  .rrow{
+    display:grid; grid-template-columns:44px 200px 1fr 1fr 110px; gap:16px;
+    padding:12px 20px; align-items:center; border-bottom:1px solid rgba(255,255,255,0.06);
+    cursor:pointer;
+  }
+  .rrow:hover{ background:rgba(255,255,255,0.03); }
+  .rrow .num{ font:600 11px var(--mono); color:var(--muted); }
+  .rrow .crop{ border-radius:4px; border:1px solid rgba(255,255,255,0.10); background-repeat:no-repeat; }
+  .rrow .model{
+    font:400 11px/1.5 var(--mono); color:var(--muted); overflow:hidden;
+    display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
+  }
+  .rrow .fixed{
+    font-size:12px; line-height:1.5; color:var(--soft); overflow:hidden;
+    display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
+  }
+  .rrow .fixed.dash{ color:var(--muted); font-style:italic; }
+  .redit{
+    margin:12px 20px; background:var(--card); border:1.5px solid var(--ruby);
+    border-radius:12px; padding:14px; display:flex; gap:16px;
+    box-shadow:0 12px 32px rgba(0,0,0,0.35);
+  }
+  .redit .left{ flex:none; display:flex; flex-direction:column; gap:6px; }
+  .redit .left .rlabel{ font:700 10px var(--mono); color:var(--ruby); letter-spacing:0.06em; }
+  .redit .left .blabel{ font:600 10px var(--mono); color:var(--muted); }
+  .redit .left .crop{ border-radius:6px; border:1px solid rgba(255,255,255,0.10); background-repeat:no-repeat; }
+  .redit .right{ flex:1; display:flex; flex-direction:column; gap:8px; min-width:0; }
+  .redit .model{ font:400 11px/1.5 var(--mono); color:var(--muted); }
+  .redit textarea{
+    width:100%; background:rgba(255,255,255,0.05); border:1px solid var(--ruby-line);
+    border-radius:8px; color:var(--text); font-family:inherit; font-size:13px;
+    line-height:1.6; padding:10px 12px; resize:vertical;
+  }
+  .redit .bottom{ display:flex; align-items:center; gap:10px; }
+  .redit .hint{ font:600 10px var(--mono); color:var(--muted); }
+
+  #drawer-bar{
+    flex:none; border-top:1px solid var(--line); display:none;
+  }
+  body[data-view="read"] #drawer-bar, body[data-view="review"] #drawer-bar{ display:block; }
+  #drawer-toggle{
+    display:flex; align-items:center; gap:10px; padding:8px 20px; cursor:pointer;
+  }
+  #drawer-toggle .lbl{ font:600 11px var(--mono); color:var(--muted); }
+  #drawer-toggle .chev{ font-size:11px; color:var(--mid); }
+  #drawer{ height:210px; display:none; flex-direction:column; gap:8px; padding:0 20px 16px; }
+  body.drawer-open #drawer{ display:flex; }
+  #drawer .head{ display:flex; align-items:center; gap:10px; flex:none; }
+  #drawer .head .t{ font-size:10px; font-weight:700; letter-spacing:0.08em; color:var(--muted); }
+  #drawer-list{ flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
+  #drawer-list .empty{ font-size:12px; color:var(--muted); padding:8px 2px; }
+  #drawer-list .rec{
+    font:400 11px/1.5 var(--mono); color:var(--mid); white-space:pre-wrap;
+    word-break:break-all; background:var(--card-deep); border-radius:6px;
+    padding:8px 10px; flex:none;
+  }
+
+  #loader{
+    position:fixed; left:50%; bottom:32px; transform:translateX(-50%); z-index:20;
+    display:none; align-items:center; gap:10px; padding:10px 18px;
+    border-radius:9999px; background:rgba(29,28,33,0.9); border:1px solid var(--line);
+    box-shadow:0 2px 10px rgba(0,0,0,0.35); font-size:13px; color:var(--mid);
+    max-width:min(560px,92vw);
+  }
+  body.busy #loader, body.failed #loader{ display:inline-flex; }
+  #loader .spin{
+    width:14px; height:14px; flex-shrink:0; border-radius:50%;
+    border:2px solid var(--line-strong); border-top-color:var(--ruby);
+    animation:spin .8s linear infinite;
+  }
+  body.failed #loader{ color:#f85149; border-color:#f85149; }
+  body.failed #loader .spin{ display:none; }
+  @keyframes spin{ to{ transform:rotate(360deg); } }
+</style>
+</head>
+<body data-view="library">
+<div id="app">
+  <div id="hdr">
+    <span class="brand">Portal</span>
+    <span class="back doc-only" id="go-library">‹ All documents</span>
+    <span class="crumb doc-only" id="doc-crumb">/ page</span>
+    <span class="crumb lib-only" id="lib-crumb">/ documents</span>
+    <div id="tabs" class="doc-only">
+      <span id="tab-read" class="on">Read</span>
+      <span id="tab-review">Review</span>
+    </div>
+    <span class="chip ruby doc-only" id="editable-badge" title="corrections post to the portal's feedback store">EDITABLE</span>
+    <div class="spacer"></div>
+    <span id="saved-counter" class="doc-only"></span>
+    <button class="btn primary lib-only" id="upload-btn">Upload</button>
+  </div>
+
+  <div id="view-library" class="view">
+    <div id="lib-drop"><span>Drop to upload</span></div>
+    <div id="lib-inner">
+      <h1>All Documents</h1>
+      <div id="lib-grid"></div>
+      <div id="lib-empty">
+        <span class="big">Read a page</span>
+        <span class="hint">Drop an image here, or click to pick one.<br>
+          The text is read out where it sits on the page, and every region is editable.</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="view-read" class="view">
+    <div id="stage">
+      <div id="frame">
+        <img id="page-img" alt="page">
+        <div id="crop-pop"><div class="lbl"></div><div class="img"></div></div>
+        <div id="editor">
+          <div class="top">
+            <span class="rlabel"></span>
+            <span class="blabel"></span>
+            <div class="spacer"></div>
+            <span class="saved-flag"><span class="dot">✓</span>Saved</span>
+          </div>
+          <textarea rows="3"></textarea>
+          <div class="bottom">
+            <button class="btn mic" type="button">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+              <span>Dictate</span>
+            </button>
+            <span class="hint"></span>
+            <div class="spacer"></div>
+            <button class="btn cancel" type="button">Close</button>
+            <button class="btn primary save" type="button">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <aside id="pane">
+      <div class="head">
+        <span class="t">TRANSCRIPT</span>
+        <span class="m" id="pane-meta"></span>
+        <div class="spacer"></div>
+        <span class="copy" id="pane-copy">Copy</span>
+      </div>
+      <div id="pane-list"></div>
+    </aside>
+  </div>
+
+  <div id="view-review" class="view">
+    <div id="review-head">
+      <span>#</span><span>CROP · SERVING RES</span><span>MODEL</span><span>REVIEWED</span><span>STATUS</span>
+    </div>
+    <div id="review-list"></div>
+  </div>
+
+  <div id="drawer-bar" class="doc-only">
+    <div id="drawer-toggle">
+      <span class="lbl" id="drawer-label"></span>
+      <div class="spacer"></div>
+      <span class="chev" id="drawer-chev">▴ show</span>
+    </div>
+    <div id="drawer">
+      <div class="head">
+        <span class="t">RECORDS</span>
+        <div class="spacer"></div>
+        <button class="btn" id="copy-jsonl">Copy JSONL</button>
+      </div>
+      <div id="drawer-list"></div>
+    </div>
+  </div>
+</div>
+
+<input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+<div id="loader"><span class="spin"></span><span id="phase-label"></span></div>
+
+<script type="module">
+import { createDictation } from './portal-dictation.js';
+
+const $ = id => document.getElementById(id);
+const CHUNK = 1024 * 1024;
+const ACCEPTED = ['image/png', 'image/jpeg', 'image/webp'];
+
+const S = {
+  view: 'library',
+  store: true,
+  docs: [],
+  sha: null, imgUrl: null, W: 0, H: 0, basis: null,
+  regions: [],           // {id, bbox:[x1,y1,x2,y2]|null, category, model}
+  texts: {}, status: {}, sources: {}, records: [],
+  drafts: {}, activeId: null, hoverId: null,
+  saving: false, drawerOpen: false, running: false, editorHome: 'read',
+  pendingCorrect: [],
+};
+
+let ws = null;
+function withSocket(fn) {
+  if (ws && ws.readyState === WebSocket.OPEN) { fn(ws); return; }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/?intent=ocr`);
+  ws.binaryType = 'arraybuffer';
+  const sock = ws;
+  ws.onopen = () => {
+    if (S.sha && !S.running) {
+      sock.send(JSON.stringify({ t: 'attach', sha: S.sha }));
+    }
+    fn(sock);
+  };
+  ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (_) {} };
+  ws.onerror = () => { if (S.running) fail('connection to the portal failed'); };
+  ws.onclose = () => {
+    if (S.running) fail('connection closed mid-read');
+    if (S.pendingCorrect.length) {
+      S.pendingCorrect = [];
+      S.saving = false;
+      renderEditor();
+      fail('connection dropped while saving — try again');
+    }
+    ws = null;
+  };
+}
+
+function setPhase(t) { $('phase-label').textContent = t; }
+function fail(msg) {
+  S.running = false;
+  document.body.classList.remove('busy');
+  document.body.classList.add('failed');
+  setPhase(msg);
+}
+
+// ---- library --------------------------------------------------------------
+
+async function loadLibrary() {
+  try {
+    const r = await fetch('/ocr-feedback/index');
+    const idx = await r.json();
+    S.docs = idx.docs || [];
+    S.store = idx.store !== false;
+  } catch (_) { S.docs = []; }
+  renderLibrary();
+  renderHeader();
+}
+
+function renderLibrary() {
+  const grid = $('lib-grid');
+  grid.textContent = '';
+  for (const d of S.docs) {
+    const card = document.createElement('div');
+    card.className = 'doc-card' + (d.sha === S.sha ? ' live' : '');
+    const thumb = document.createElement('div');
+    thumb.className = 'doc-thumb';
+    thumb.style.backgroundImage = `url('/ocr-feedback/page/${d.sha}')`;
+    const body = document.createElement('div');
+    body.className = 'doc-body';
+    const row = document.createElement('div');
+    row.className = 'doc-row';
+    const name = document.createElement('span');
+    name.className = 'doc-name';
+    name.textContent = d.sha.slice(0, 8) + '…' + d.ext;
+    const distinct = d.distinct != null ? d.distinct : d.corrected;
+    const done = d.regions != null && distinct >= d.regions && d.regions > 0;
+    const chip = document.createElement('span');
+    chip.className = 'chip ' + (done ? 'green' : d.corrected > 0 ? 'ruby' : '');
+    chip.textContent = done ? 'DONE' : d.corrected > 0 ? 'IN REVIEW' : 'UPLOADED';
+    row.append(name, chip);
+    const prog = document.createElement('div');
+    prog.className = 'doc-prog';
+    const bar = document.createElement('div');
+    bar.style.width = d.regions ? Math.min(100, Math.round(d.corrected / d.regions * 100)) + '%' : '0%';
+    prog.append(bar);
+    const meta = document.createElement('span');
+    meta.className = 'doc-meta';
+    meta.textContent = d.regions != null
+      ? `${Math.min(d.corrected, d.regions)} / ${d.regions}`
+      : `${d.corrected} corrections`;
+    body.append(row, prog, meta);
+    card.append(thumb, body);
+    card.addEventListener('click', () => openDoc(d.sha));
+    grid.append(card);
+  }
+  $('lib-empty').style.display = S.docs.length ? 'none' : 'flex';
+}
+
+async function openDoc(sha) {
+  const r = await fetch(`/ocr-feedback/doc/${sha}`);
+  const doc = await r.json();
+  resetDoc();
+  S.sha = sha;
+  S.imgUrl = `/ocr-feedback/page/${sha}`;
+  S.basis = doc.basis || null;
+  const els = doc.elements || [];
+  S.regions = els.map((el, i) => ({
+    id: i + 1,
+    bbox: Array.isArray(el.bbox) ? el.bbox : null,
+    category: el.category || null,
+    model: el.text || '',
+  })).filter(rg => rg.model || rg.bbox);
+  for (const c of doc.corrections || []) {
+    const rid = c.region != null ? c.region
+      : 1 + S.regions.findIndex(rg => JSON.stringify(rg.bbox) === JSON.stringify(c.bbox));
+    if (rid >= 1) {
+      S.texts[rid] = c.corrected_text;
+      S.status[rid] = 'saved';
+      S.sources[rid] = c.source || 'typed';
+    }
+    S.records.push(c);
+  }
+  withSocket(sock => sock.send(JSON.stringify({ t: 'attach', sha })));
+  enterDoc();
+}
+
+// ---- new page run ---------------------------------------------------------
+
+function submit(file) {
+  if (S.running) return;
+  if (!ACCEPTED.includes(file.type)) return;
+  resetDoc();
+  S.running = true;
+  S.imgUrl = URL.createObjectURL(file);
+  document.body.classList.add('busy');
+  setPhase('uploading…');
+  file.arrayBuffer().then(buf => {
+    withSocket(sock => {
+      sock.send(JSON.stringify({ t: 'begin', media_type: file.type }));
+      for (let off = 0; off < buf.byteLength; off += CHUNK)
+        sock.send(buf.slice(off, Math.min(off + CHUNK, buf.byteLength)));
+      sock.send(JSON.stringify({ t: 'go', mode: 'layout' }));
+    });
+  }).catch(e => fail(String(e)));
+  enterDoc();
+}
+
+function handle(msg) {
+  if (msg.t === 'ocr_phase') {
+    const names = { received: 'received', queued: 'waiting for the reader…', recognizing: 'reading the page…' };
+    setPhase(names[msg.phase] || msg.phase);
+  } else if (msg.t === 'ocr_meta') {
+    if (msg.width && msg.height) { S.W = msg.width; S.H = msg.height; placeFrame(); }
+  } else if (msg.t === 'ocr_region') {
+    S.regions.push({
+      id: S.regions.length + 1,
+      bbox: Array.isArray(msg.bbox) ? msg.bbox : null,
+      category: msg.category || null,
+      model: msg.text || '',
+    });
+    renderRegions(); renderPane(); renderHeader();
+  } else if (msg.t === 'ocr_delta') {
+    if (!S._deltaRegion) {
+      S._deltaRegion = { id: S.regions.length + 1, bbox: null, category: null, model: '' };
+      S.regions.push(S._deltaRegion);
+    }
+    S._deltaRegion.model += (S._deltaRegion.model ? '\n' : '') + (msg.text || '');
+    renderPane();
+  } else if (msg.t === 'ocr_done') {
+    S.running = false;
+    document.body.classList.remove('busy');
+    if (msg.page_sha) S.sha = msg.page_sha;
+    renderAll();
+  } else if (msg.t === 'ocr_attach_ok') {
+    /* session bound; corrections may flow */
+  } else if (msg.t === 'ocr_correct_ok') {
+    const pend = S.pendingCorrect.shift();
+    if (pend) {
+      S.saving = false;
+      S.texts[pend.id] = pend.text;
+      S.status[pend.id] = 'saved';
+      S.sources[pend.id] = pend.source;
+      S.records.push(pend.record);
+      delete S.drafts[pend.id];
+      renderAll(); renderEditor();
+    }
+  } else if (msg.t === 'ocr_err') {
+    const pend = S.pendingCorrect.shift();
+    if (pend) { S.saving = false; renderEditor(); fail(msg.e || 'save failed'); return; }
+    fail(msg.e || 'the reader failed');
+  }
+}
+
+// ---- doc state ------------------------------------------------------------
+
+function resetDoc() {
+  if (S.imgUrl && S.imgUrl.startsWith('blob:')) URL.revokeObjectURL(S.imgUrl);
+  Object.assign(S, {
+    sha: null, imgUrl: null, W: 0, H: 0, basis: null, regions: [],
+    texts: {}, status: {}, sources: {}, records: [], drafts: {},
+    activeId: null, hoverId: null, saving: false, running: false, pendingCorrect: [],
+  });
+  document.body.classList.remove('failed');
+}
+
+function enterDoc() {
+  setView('read');
+  const img = $('page-img');
+  img.onload = () => {
+    if (!S.W) { S.W = img.naturalWidth; S.H = img.naturalHeight; }
+    placeFrame(); renderAll();
+  };
+  img.src = S.imgUrl;
+  renderAll();
+}
+
+function setView(v) {
+  S.view = v;
+  document.body.dataset.view = v;
+  $('tab-read').classList.toggle('on', v === 'read');
+  $('tab-review').classList.toggle('on', v === 'review');
+  if (v === 'library') { S.activeId = null; loadLibrary(); }
+  renderAll(); renderEditor();
+}
+
+function placeFrame() {
+  if (S.W && S.H) $('frame').style.aspectRatio = `${S.W} / ${S.H}`;
+}
+
+function pct(rg) {
+  const [x1, y1, x2, y2] = rg.bbox;
+  return {
+    l: 100 * x1 / S.W, t: 100 * y1 / S.H,
+    w: 100 * Math.max(x2 - x1, 1) / S.W, h: 100 * Math.max(y2 - y1, 1) / S.H,
+  };
+}
+function cropCss(rg, w) {
+  const p = pct(rg);
+  const h = Math.round(w * (p.h / p.w) * (S.H / S.W) * (S.W / S.H));
+  const el = {};
+  el.width = w + 'px';
+  el.height = Math.max(24, Math.round(w * ((rg.bbox[3] - rg.bbox[1]) / (rg.bbox[2] - rg.bbox[0])))) + 'px';
+  el.backgroundImage = `url('${S.imgUrl}')`;
+  el.backgroundSize = `${100 / p.w * 100}% ${100 / p.h * 100}%`;
+  const px = p.w >= 100 ? 0 : p.l / (100 - p.w) * 100;
+  const py = p.h >= 100 ? 0 : p.t / (100 - p.h) * 100;
+  el.backgroundPosition = `${px}% ${py}%`;
+  return el;
+}
+
+// ---- read view ------------------------------------------------------------
+
+function renderRegions() {
+  const frame = $('frame');
+  frame.querySelectorAll('.region').forEach(n => n.remove());
+  for (const rg of S.regions) {
+    if (!rg.bbox || !S.W) continue;
+    const p = pct(rg);
+    const el = document.createElement('div');
+    el.className = 'region'
+      + (S.status[rg.id] === 'saved' ? ' saved' : '')
+      + (S.activeId === rg.id ? ' active' : '');
+    el.style.left = p.l + '%';
+    el.style.top = p.t + '%';
+    el.style.width = p.w + '%';
+    el.style.height = p.h + '%';
+    if (S.status[rg.id] === 'saved') {
+      const tick = document.createElement('span');
+      tick.className = 'tick';
+      tick.textContent = '✓';
+      el.append(tick);
+    }
+    el.addEventListener('click', () => select(rg.id));
+    el.addEventListener('mouseenter', () => hover(rg.id));
+    el.addEventListener('mouseleave', () => hover(null));
+    frame.append(el);
+  }
+}
+
+function hover(id) {
+  S.hoverId = id;
+  const pop = $('crop-pop');
+  const rg = S.regions.find(r => r.id === id);
+  if (!rg || !rg.bbox || S.activeId === id || S.view !== 'read') {
+    pop.style.display = 'none';
+  } else {
+    const p = pct(rg);
+    const [x1, y1, x2, y2] = rg.bbox;
+    pop.querySelector('.lbl').textContent =
+      `SERVING CROP · ${x2 - x1}×${y2 - y1} px` +
+      (S.basis && S.basis.mode ? ` · ${S.basis.mode}` : '');
+    Object.assign(pop.querySelector('.img').style, cropCss(rg, 324));
+    pop.style.left = p.l + '%';
+    if (p.t < 22) { pop.style.top = `calc(${p.t + p.h}% + 8px)`; pop.style.bottom = 'auto'; }
+    else { pop.style.bottom = `calc(${100 - p.t}% + 8px)`; pop.style.top = 'auto'; }
+    pop.style.display = 'block';
+  }
+  document.querySelectorAll('.prow').forEach(n => {
+    n.classList.toggle('hover', Number(n.dataset.id) === id);
+  });
+}
+
+function renderPane() {
+  const list = $('pane-list');
+  list.textContent = '';
+  for (const rg of S.regions) {
+    const row = document.createElement('div');
+    row.className = 'prow'
+      + (S.status[rg.id] === 'saved' ? ' saved' : '')
+      + (S.activeId === rg.id ? ' active' : '');
+    row.dataset.id = rg.id;
+    if (S.status[rg.id] === 'saved') {
+      const t = document.createElement('span');
+      t.className = 'tick';
+      t.textContent = '✓';
+      row.append(t);
+    }
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = S.texts[rg.id] != null ? S.texts[rg.id] : rg.model;
+    row.append(txt);
+    row.addEventListener('click', () => select(rg.id));
+    row.addEventListener('mouseenter', () => hover(rg.id));
+    row.addEventListener('mouseleave', () => hover(null));
+    list.append(row);
+  }
+  $('pane-meta').textContent = `${S.regions.length} regions`;
+}
+
+// ---- editor (shared by read + review) -------------------------------------
+
+let dict = null, dictBase = '';
+function dictationUrl() {
+  let cfg = {};
+  try { cfg = JSON.parse(localStorage.getItem('pd-talk-config-v1') || '{}'); } catch (_) {}
+  return cfg.url || (window.__PORTAL_DEFAULTS || {}).url || '';
+}
+function stopDictation() {
+  if (dict) { try { dict.stop(); } catch (_) {} dict = null; }
+  renderEditor();
+}
+function startDictation(ta) {
+  const url = dictationUrl();
+  if (!url) { fail('no dictation URL configured — set one in /dictate'); return; }
+  dictBase = ta.value ? ta.value.replace(/\s*$/, ' ') : '';
+  const put = v => { ta.value = v; if (S.activeId != null) S.drafts[S.activeId] = v; };
+  dict = createDictation({
+    url,
+    onPartial: t => { put(dictBase + t); },
+    onFinal: t => { dictBase = (dictBase + t).replace(/\s*$/, ' '); put(dictBase); },
+    onError: () => stopDictation(),
+    onState: st => { if (st === 'idle') { dict = null; renderEditor(); } },
+  });
+  dict.start();
+  renderEditor();
+}
+
+function select(id) {
+  stopDictation();
+  S.activeId = id;
+  if (S.drafts[id] == null) {
+    S.drafts[id] = S.texts[id] != null ? S.texts[id] : (S.regions.find(r => r.id === id) || {}).model || '';
+  }
+  renderAll(); renderEditor();
+  const ta = S.view === 'read'
+    ? $('editor').querySelector('textarea')
+    : document.querySelector('.redit textarea');
+  if (ta) { ta.focus(); }
+}
+
+function closeEditor() {
+  stopDictation();
+  if (S.activeId != null) delete S.drafts[S.activeId];
+  S.activeId = null;
+  renderAll(); renderEditor();
+}
+
+function save(id) {
+  if (!S.store) { fail('no store: set PORTAL_DATA_DIR on the portal to save corrections'); return; }
+  if (S.saving) return;
+  stopDictation();
+  const rg = S.regions.find(r => r.id === id);
+  const text = (S.drafts[id] != null ? S.drafts[id] : rg.model).trim();
+  if (!text) return;
+  const source = S.sources[id] === 'voice' || (dictBase && dict) ? 'voice' : (S._voiced === id ? 'voice' : 'typed');
+  S.saving = true;
+  renderEditor();
+  const record = {
+    page_sha: S.sha, region: id, bbox: rg.bbox, category: rg.category,
+    model_text: rg.model, corrected_text: text, source,
+    basis: S.basis, ts: new Date().toISOString(),
+  };
+  S.pendingCorrect.push({ id, text, source, record });
+  withSocket(sock => sock.send(JSON.stringify({
+    t: 'correct', region: id, bbox: rg.bbox, category: rg.category,
+    model_text: rg.model, corrected_text: text, source,
+  })));
+}
+
+function wireEditor(root, rg) {
+  const ta = root.querySelector('textarea');
+  ta.value = S.drafts[rg.id] != null ? S.drafts[rg.id] : (S.texts[rg.id] != null ? S.texts[rg.id] : rg.model);
+  ta.rows = Math.max(3, Math.ceil(ta.value.length / 60));
+  ta.oninput = () => { S.drafts[rg.id] = ta.value; };
+  ta.onkeydown = e => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(rg.id); }
+    else if (e.key === 'Escape') {
+      e.preventDefault();
+      ta.value = S.texts[rg.id] != null ? S.texts[rg.id] : rg.model;
+      S.drafts[rg.id] = ta.value;
+    }
+  };
+  const mic = root.querySelector('.mic');
+  mic.classList.toggle('rec', !!dict);
+  mic.querySelector('span:last-child').textContent = dict ? 'Stop' : 'Dictate';
+  mic.onclick = () => {
+    if (dict) { stopDictation(); }
+    else { S._voiced = rg.id; startDictation(ta); }
+  };
+  root.querySelector('.cancel').onclick = closeEditor;
+  const sv = root.querySelector('.save');
+  sv.textContent = S.saving ? 'Saving…' : 'Save';
+  sv.classList.toggle('busy', S.saving);
+  sv.onclick = () => save(rg.id);
+  const flag = root.querySelector('.saved-flag');
+  if (flag) {
+    const clean = S.status[rg.id] === 'saved'
+      && (S.drafts[rg.id] == null || S.drafts[rg.id] === S.texts[rg.id]) && !S.saving;
+    flag.classList.toggle('on', clean);
+  }
+  const hint = root.querySelector('.hint');
+  if (hint) hint.textContent = S.saving ? 'POST corrections …' : dict ? 'Listening…' : '⌘↩ SAVE · ESC REVERT';
+}
+
+function renderEditor() {
+  const ed = $('editor');
+  const rg = S.regions.find(r => r.id === S.activeId);
+  if (!rg || S.view !== 'read') { ed.style.display = 'none'; return; }
+  ed.style.display = 'flex';
+  const p = rg.bbox ? pct(rg) : { l: 20, t: 40, w: 60, h: 10 };
+  ed.style.left = p.l + '%';
+  ed.style.width = Math.max(p.w, 44) + '%';
+  if (p.t + p.h < 68) {
+    ed.style.top = `calc(${p.t + p.h}% + 8px)`;
+    ed.style.transform = 'none';
+  } else {
+    ed.style.top = p.t + '%';
+    ed.style.transform = 'translateY(calc(-100% - 8px))';
+  }
+  ed.querySelector('.rlabel').textContent = 'REGION ' + String(rg.id).padStart(2, '0');
+  ed.querySelector('.blabel').textContent = rg.bbox ? `bbox [${rg.bbox.join(', ')}]` : 'no bbox';
+  wireEditor(ed, rg);
+}
+
+// ---- review view ----------------------------------------------------------
+
+function renderReview() {
+  const list = $('review-list');
+  list.textContent = '';
+  for (const rg of S.regions) {
+    if (S.activeId === rg.id && S.view === 'review') {
+      const ed = document.createElement('div');
+      ed.className = 'redit';
+      const left = document.createElement('div');
+      left.className = 'left';
+      const rl = document.createElement('span');
+      rl.className = 'rlabel';
+      rl.textContent = 'REGION ' + String(rg.id).padStart(2, '0');
+      left.append(rl);
+      if (rg.bbox) {
+        const crop = document.createElement('div');
+        crop.className = 'crop';
+        Object.assign(crop.style, cropCss(rg, 380));
+        crop.style.height = Math.min(160, parseInt(crop.style.height)) + 'px';
+        left.append(crop);
+      }
+      const bl = document.createElement('span');
+      bl.className = 'blabel';
+      bl.textContent = rg.bbox ? `bbox [${rg.bbox.join(', ')}]` : 'no bbox';
+      left.append(bl);
+      const right = document.createElement('div');
+      right.className = 'right';
+      const model = document.createElement('span');
+      model.className = 'model';
+      model.textContent = rg.model;
+      const ta = document.createElement('textarea');
+      const bottom = document.createElement('div');
+      bottom.className = 'bottom';
+      bottom.innerHTML = `
+        <button class="btn mic" type="button">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          <span>Dictate</span></button>
+        <span class="hint"></span>
+        <div class="spacer"></div>
+        <span class="saved-flag"><span class="dot">✓</span>Saved</span>
+        <button class="btn cancel" type="button">Close</button>
+        <button class="btn primary save" type="button">Save</button>`;
+      right.append(model, ta, bottom);
+      ed.append(left, right);
+      list.append(ed);
+      wireEditor(ed, rg);
+      continue;
+    }
+    const row = document.createElement('div');
+    row.className = 'rrow';
+    const num = document.createElement('span');
+    num.className = 'num';
+    num.textContent = String(rg.id).padStart(2, '0');
+    const crop = document.createElement('div');
+    crop.className = 'crop';
+    if (rg.bbox) {
+      Object.assign(crop.style, cropCss(rg, 200));
+      crop.style.height = Math.min(88, parseInt(crop.style.height)) + 'px';
+    }
+    const model = document.createElement('span');
+    model.className = 'model';
+    model.textContent = rg.model;
+    const fixed = document.createElement('span');
+    const hasFix = S.texts[rg.id] != null;
+    fixed.className = 'fixed' + (hasFix ? '' : ' dash');
+    fixed.textContent = hasFix ? S.texts[rg.id] : '—';
+    const chip = document.createElement('span');
+    const saved = S.status[rg.id] === 'saved';
+    chip.className = 'chip' + (saved ? ' green' : '');
+    chip.textContent = saved ? 'REVIEWED' : 'PENDING';
+    row.append(num, crop, model, fixed, chip);
+    row.addEventListener('click', () => select(rg.id));
+    list.append(row);
+  }
+}
+
+// ---- drawer + header ------------------------------------------------------
+
+function renderDrawer() {
+  const n = S.records.length;
+  $('drawer-label').textContent = `corrections.jsonl · ${n} record${n === 1 ? '' : 's'}`;
+  $('drawer-chev').textContent = S.drawerOpen ? '▾ hide' : '▴ show';
+  document.body.classList.toggle('drawer-open', S.drawerOpen);
+  const list = $('drawer-list');
+  list.textContent = '';
+  if (!n) {
+    const e = document.createElement('span');
+    e.className = 'empty';
+    e.textContent = 'No records yet. Fix a region and save.';
+    list.append(e);
+    return;
+  }
+  for (const r of [...S.records].reverse()) {
+    const d = document.createElement('div');
+    d.className = 'rec';
+    d.textContent = JSON.stringify(r);
+    list.append(d);
+  }
+}
+
+function renderHeader() {
+  const badge = $('editable-badge');
+  if (S.store) {
+    badge.textContent = 'EDITABLE';
+    badge.classList.add('ruby');
+    badge.title = "corrections post to the portal's feedback store";
+  } else {
+    badge.textContent = 'READ-ONLY';
+    badge.classList.remove('ruby');
+    badge.title = 'no store: set PORTAL_DATA_DIR on the portal to save corrections';
+  }
+  const saved = Object.values(S.status).filter(v => v === 'saved').length;
+  $('saved-counter').textContent = `${saved} / ${S.regions.length} reviewed`;
+  $('doc-crumb').textContent = '/ ' + (S.sha ? S.sha.slice(0, 8) + '…' : 'page');
+  document.querySelectorAll('.lib-only').forEach(n => {
+    n.style.display = S.view === 'library' ? '' : 'none';
+  });
+}
+
+function renderAll() {
+  renderHeader();
+  if (S.view === 'read') { renderRegions(); renderPane(); }
+  if (S.view === 'review') renderReview();
+  renderDrawer();
+}
+
+// ---- top-level wiring -----------------------------------------------------
+
+$('tab-read').addEventListener('click', () => setView('read'));
+$('tab-review').addEventListener('click', () => setView('review'));
+$('go-library').addEventListener('click', () => setView('library'));
+$('upload-btn').addEventListener('click', () => $('file-input').click());
+$('lib-empty').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', () => {
+  if ($('file-input').files[0]) submit($('file-input').files[0]);
+  $('file-input').value = '';
+});
+['dragover', 'dragenter'].forEach(t => document.addEventListener(t, e => {
+  e.preventDefault();
+  if (S.view === 'library') document.body.classList.add('dragging');
+}));
+['dragleave', 'drop'].forEach(t => document.addEventListener(t, e => {
+  e.preventDefault(); document.body.classList.remove('dragging');
+}));
+document.addEventListener('drop', e => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) submit(f);
+});
+$('drawer-toggle').addEventListener('click', () => {
+  S.drawerOpen = !S.drawerOpen;
+  renderDrawer();
+});
+$('copy-jsonl').addEventListener('click', () => {
+  navigator.clipboard.writeText(S.records.map(r => JSON.stringify(r)).join('\n'));
+  $('copy-jsonl').textContent = 'Copied';
+  setTimeout(() => { $('copy-jsonl').textContent = 'Copy JSONL'; }, 1500);
+});
+$('pane-copy').addEventListener('click', () => {
+  const text = S.regions.map(rg => S.texts[rg.id] != null ? S.texts[rg.id] : rg.model).join('\n');
+  navigator.clipboard.writeText(text);
+  $('pane-copy').textContent = 'Copied';
+  setTimeout(() => { $('pane-copy').textContent = 'Copy'; }, 1200);
+});
+window.addEventListener('resize', placeFrame);
+
+setView('library');
+</script>
+</body>
+</html>

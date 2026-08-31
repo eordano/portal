@@ -22,10 +22,19 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("portal.service")
     machine.wait_for_open_port(8080)
 
-    machine.succeed("curl -sf http://127.0.0.1:8080/_health | grep -q ok")
-    machine.succeed("curl -sf http://127.0.0.1:8080/ | grep -qi '<html'")
-    machine.succeed("curl -sf http://127.0.0.1:8080/talk.html | grep -q portal-dictation.js")
-    machine.succeed("curl -sf http://127.0.0.1:8080/portal-defaults.js | grep -q 'wss://stt.invalid'")
+    # Each body is fetched to a file and grepped there, never piped into
+    # `grep -q`: the page is well past a pipe buffer, so grep exits on the
+    # first line, curl dies of EPIPE and the check fails (curl 23) over a
+    # page that was served perfectly. That is a race on the page's size,
+    # which is exactly the thing most likely to change.
+    def serves(path, pattern):
+        machine.succeed(f"curl -sf http://127.0.0.1:8080{path} -o /tmp/body")
+        machine.succeed(f"grep -q {pattern} /tmp/body")
+
+    serves("/_health", "ok")
+    serves("/", "'<html'")
+    serves("/talk.html", "portal-dictation.js")
+    serves("/portal-defaults.js", "'wss://stt.invalid'")
     machine.fail("curl -sf http://127.0.0.1:8080/../server.py")
   '';
 }

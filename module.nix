@@ -9,6 +9,8 @@ let
   cfg = config.services.portal;
 
   optionalEnv = name: value: lib.optionalAttrs (value != null) { ${name} = value; };
+
+  optionalNumEnv = name: value: lib.optionalAttrs (value != null) { ${name} = toString value; };
 in
 {
   options.services.portal = {
@@ -53,7 +55,10 @@ in
       default = "openai";
       description = ''
         Wire format for the agent chat (?intent=realtime). "openai" targets
-        /v1/chat/completions, "anthropic" targets /v1/messages.
+        /v1/chat/completions, "anthropic" targets /v1/messages. The server's
+        own default is "anthropic"; this module defaults to "openai" because
+        the deployment it is written for points at an in-network endpoint
+        that needs no key.
       '';
     };
 
@@ -61,6 +66,18 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Host for the agent-chat LLM. Null falls back to the per-API default.";
+    };
+
+    agentAllowedHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "llm-backup.example.org" ];
+      description = ''
+        Additional agent hosts that browser sessions may select at runtime.
+        The configured agentHost is always allowed. Keeping this empty prevents
+        the unauthenticated chat endpoint from being used as an arbitrary HTTPS
+        request proxy.
+      '';
     };
 
     agentModel = lib.mkOption {
@@ -78,6 +95,33 @@ in
       '';
     };
 
+    stateDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "portal";
+      description = ''
+        StateDirectory under /var/lib for the per-room trajectory store,
+        handed to the server as PORTAL_DATA_DIR. Null leaves the store off,
+        which is the server's own default: no directory, no tools, nothing
+        written to disk. A path cannot simply be set through `environment`
+        instead -- the unit runs with ProtectSystem = "strict" under a
+        DynamicUser, so only a StateDirectory is writable.
+      '';
+    };
+
+    adminTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        EnvironmentFile providing PORTAL_ADMIN_TOKEN=... Required for the
+        ?intent=admin observation lane whenever a reverse proxy fronts this
+        service: the lane's other gate is a loopback peer check, and a
+        same-host proxy makes every remote connection loopback. Without a
+        token behind a proxy, the lane mirrors every room's conversation to
+        anyone who can reach the vhost.
+      '';
+    };
+
     speachesUrl = lib.mkOption {
       type = lib.types.str;
       default = "";
@@ -90,7 +134,7 @@ in
 
     sttModel = lib.mkOption {
       type = lib.types.str;
-      default = "Systran/faster-whisper-small";
+      default = "deepdml/faster-whisper-large-v3-turbo-ct2";
       description = "Default dictation model offered to the browser.";
     };
 
@@ -101,6 +145,47 @@ in
         Skip certificate verification on both upstreams. Only for hosts
         whose certificate this machine cannot chain -- an internal CA or a
         self-signed test stub.
+      '';
+    };
+
+    meta = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = ''
+        Whether a live audio lane runs turns in meta mode, where the model
+        drives its own turn through the say/end_turn tools. Null keeps the
+        server's default (on).
+      '';
+    };
+
+    metaSteps = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Tool-step budget of one meta-mode turn. Null keeps the server's default (50).";
+    };
+
+    voicesTtl = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = "Seconds a /voices listing stays cached. Null keeps the server's default (300).";
+    };
+
+    toolDeltaEvery = lib.mkOption {
+      type = lib.types.nullOr lib.types.float;
+      default = null;
+      description = ''
+        Seconds between tool_delta frames while one tool call's arguments
+        stream. Null keeps the server's default (0.15).
+      '';
+    };
+
+    toolHistoryBytes = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = ''
+        Byte budget for tool results kept verbatim in a room's history;
+        older results collapse once a turn exceeds it. Null keeps the
+        server's default (200000).
       '';
     };
 
@@ -136,9 +221,20 @@ in
       // lib.optionalAttrs (cfg.upstreamHosts != [ ]) {
         PORTAL_UPSTREAM = lib.concatStringsSep "," cfg.upstreamHosts;
       }
+      // lib.optionalAttrs (cfg.agentAllowedHosts != [ ]) {
+        PORTAL_AGENT_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.agentAllowedHosts;
+      }
+      // lib.optionalAttrs (cfg.stateDir != null) {
+        PORTAL_DATA_DIR = "/var/lib/${cfg.stateDir}";
+      }
       // lib.optionalAttrs cfg.tlsInsecure { PORTAL_TLS_INSECURE = "1"; }
       // optionalEnv "PORTAL_AGENT_HOST" cfg.agentHost
       // optionalEnv "PORTAL_AGENT_MODEL" cfg.agentModel
+      // lib.optionalAttrs (cfg.meta != null) { PORTAL_META = if cfg.meta then "1" else "0"; }
+      // optionalNumEnv "PORTAL_META_STEPS" cfg.metaSteps
+      // optionalNumEnv "PORTAL_VOICES_TTL" cfg.voicesTtl
+      // optionalNumEnv "PORTAL_TOOL_DELTA_EVERY" cfg.toolDeltaEvery
+      // optionalNumEnv "PORTAL_TOOL_HISTORY_BYTES" cfg.toolHistoryBytes
       // cfg.environment;
 
       serviceConfig = {
@@ -146,7 +242,10 @@ in
         Restart = "on-failure";
         RestartSec = "5s";
         DynamicUser = true;
-        EnvironmentFile = lib.mkIf (cfg.agentKeyFile != null) cfg.agentKeyFile;
+        EnvironmentFile = lib.mkIf (cfg.agentKeyFile != null || cfg.adminTokenFile != null) (
+          lib.optional (cfg.agentKeyFile != null) cfg.agentKeyFile
+          ++ lib.optional (cfg.adminTokenFile != null) cfg.adminTokenFile
+        );
 
         NoNewPrivileges = true;
         PrivateTmp = true;
@@ -164,6 +263,10 @@ in
         RestrictNamespaces = true;
         LockPersonality = true;
         RestrictRealtime = true;
+      }
+      // lib.optionalAttrs (cfg.stateDir != null) {
+        StateDirectory = cfg.stateDir;
+        StateDirectoryMode = "0700";
       };
     };
 

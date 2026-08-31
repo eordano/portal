@@ -24,13 +24,12 @@
     background: var(--bg);
     color: var(--text);
     height: 100vh;
-    height: 100dvh; /* dynamic viewport: respects mobile address bar */
+    height: 100dvh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
 
-  /* Background viz */
   #viz-canvas {
     position: fixed;
     top: 0; left: 0;
@@ -39,7 +38,6 @@
     z-index: 0;
   }
 
-  /* Main content (single centered column) */
   .main {
     flex: 1;
     display: flex;
@@ -79,7 +77,6 @@
   @keyframes hint-fade {
     to { opacity: 0; }
   }
-  /* Server-down overrides the placeholder hint and never fades. */
   body.server-down .transcript-wrap:empty::after {
     content: 'Server is down — check connection';
     color: var(--red);
@@ -87,12 +84,10 @@
     opacity: 1;
   }
 
-  /* Text states — same colour/weight as final, only opacity/italic differ */
   .w-done    { color: var(--text); font-weight: 400; }
   .w-pending { color: rgba(230, 237, 243, 0.88); font-weight: 400; }
   .w-fast    { color: rgba(230, 237, 243, 0.65); font-weight: 400; font-style: italic; }
 
-  /* Bottom bar: 3-col grid; side groups hug the mic so it stays centered */
   .bottombar {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
@@ -110,7 +105,7 @@
     align-items: center;
     gap: 10px;
   }
-  .bottom-group.left  { justify-self: end; }   /* hug the mic, not the edge */
+  .bottom-group.left  { justify-self: end; }
   .bottom-group.right { justify-self: start; }
   .action-btn {
     font-family: inherit;
@@ -141,7 +136,7 @@
   }
   .action-btn.clear {
     color: var(--dim);
-    visibility: hidden; /* shown by updateButtons() once there's final text */
+    visibility: hidden;
   }
   .action-btn.icon-only {
     min-width: 0;
@@ -155,7 +150,6 @@
   .action-btn.active { border-color: var(--accent); color: var(--accent); }
   .action-btn svg { flex-shrink: 0; }
 
-  /* Mic area */
   .mic-wrap {
     position: relative;
     flex-shrink: 0;
@@ -222,7 +216,6 @@
   }
   .mic-btn.recording ~ .mic-elapsed { opacity: 1; }
 
-  /* Corner icons */
   .corner-btns {
     position: fixed;
     top: 10px;
@@ -248,7 +241,6 @@
   .icon-btn:hover { color: var(--text); border-color: var(--accent); }
   .icon-btn.active { color: var(--accent); border-color: var(--accent); }
 
-  /* Floating screen preview */
   .screen-pip {
     position: fixed;
     bottom: 110px; right: 16px;
@@ -276,7 +268,6 @@
     position: absolute; bottom: 0; left: 0; right: 0;
   }
 
-  /* Drawers */
   .drawer-overlay {
     position: fixed; inset: 0;
     background: rgba(0,0,0,0.5);
@@ -315,7 +306,6 @@
   }
   .drawer-body { padding: 16px; flex: 1; overflow-y: auto; }
 
-  /* Drawer tabs (Settings / Log / Screen) */
   .main-tabs {
     display: flex;
     border-bottom: 1px solid var(--border);
@@ -348,20 +338,18 @@
   }
   .cfg-group textarea { resize: vertical; min-height: 80px; line-height: 1.4; }
 
-  /* Debug log entries */
   .debug-entry {
     display: flex; gap: 6px;
     border-bottom: 1px solid #21262d;
     padding: 3px 0; font-size: 11px; line-height: 1.6;
   }
   .debug-ts { color: var(--dim); min-width: 72px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
-  .debug-meta { display: contents; }  /* desktop: children flow inline */
+  .debug-meta { display: contents; }
   .debug-src { min-width: 55px; font-weight: 600; flex-shrink: 0; }
   .debug-src.fast { color: var(--green); }
   .debug-src.quality { color: var(--accent); }
   .debug-src.llm { color: var(--purple); }
   .debug-src.system { color: var(--dim); }
-  /* Desktop: delay + evt share one column, delay first */
   .debug-msevt {
     display: inline-flex;
     align-items: baseline;
@@ -384,12 +372,11 @@
   }
   .screenshot-strip img:hover { opacity: 1; }
 
-  /* Final side-by-side view */
   .final-compare {
     display: none;
     width: 100%;
     max-width: 1000px;
-    margin: auto;                    /* centered horizontally in the flex area */
+    margin: auto;
     padding: 24px 32px;
     gap: 32px;
     flex-direction: row;
@@ -433,7 +420,6 @@
     box-shadow: inset 0 -1px 0 0 rgba(139,148,158,0.25);
   }
   .final-copy { align-self: center; min-width: 110px; }
-  /* Mobile tabs (hidden on desktop) */
   .final-tabs { display: none; }
   @media (max-width: 700px) {
     .final-compare {
@@ -468,11 +454,10 @@
     }
     .final-compare .final-col { display: none; }
     .final-compare .final-col.active { display: flex; }
-    .final-compare .final-label { display: none; } /* tab header replaces label */
+    .final-compare .final-label { display: none; }
     .final-compare textarea { min-height: 60vh; }
   }
 
-  /* Inline confirm: button morphs into [✓][×], tick on anti-accident side */
   .inline-confirm {
     display: inline-flex;
     align-items: center;
@@ -514,7 +499,6 @@
   }
   .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
 
-  /* Mobile */
   @media (max-width: 600px) {
     .transcript-wrap {
       padding: 12px 14px;
@@ -536,7 +520,6 @@
     .icon-btn { width: 30px; height: 30px; }
     .mic-elapsed { font-size: 10px; bottom: calc(100% + 4px); }
 
-    /* Mobile log: 3 columns — ts | (src / evt / ms stacked) | detail */
     .debug-entry {
       display: grid;
       grid-template-columns: auto auto 1fr;
@@ -556,7 +539,6 @@
       gap: 1px;
       min-width: 0;
     }
-    /* Mobile stack order: src, evt, ms */
     .debug-msevt .debug-ms  { order: 2; }
     .debug-msevt .debug-evt { order: 1; }
     .debug-src, .debug-evt, .debug-ms {
@@ -568,7 +550,6 @@
     .debug-ms:empty { display: none; }
   }
 
-  /* History drawer */
   .history-actions-bar {
     display: flex; gap: 6px; padding: 10px 16px;
     border-bottom: 1px solid var(--border);
@@ -628,7 +609,6 @@
   <button class="icon-btn" onclick="toggleSettings()" title="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg></button>
 </div>
 
-<!-- ── Main: centered transcript ───────────────────────────── -->
 <div class="main">
   <div class="transcript-area" id="transcript-area">
     <div class="transcript-wrap" id="transcript"></div>
@@ -651,7 +631,6 @@
   </div>
 </div>
 
-<!-- ── Bottom Bar ──────────────────────────────────────────── -->
 <div class="bottombar">
   <div class="bottom-group left">
     <button class="action-btn clear icon-only" onclick="clearAll()" title="Clear" aria-label="Clear">
@@ -663,19 +642,17 @@
     <span class="mic-elapsed" id="elapsed-time"></span>
   </div>
   <div class="bottom-group right">
-    <button class="action-btn icon-only" id="btn-screen" onclick="toggleScreenShare()" title="Share screen — capture periodic screenshots for context" aria-label="Share screen">
+    <button class="action-btn icon-only" id="btn-screen" onclick="toggleScreenShare()" title="Share screen — capture periodic screenshots on this page (not sent to the model)" aria-label="Share screen">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
     </button>
   </div>
 </div>
 
-<!-- ── Screen PiP ─────────────────────────────────────────── -->
 <div class="screen-pip" id="screen-pip" onclick="toggleScreenMaximize()">
   <video id="screen-video" autoplay muted playsinline></video>
   <div class="screen-pip-label" id="screen-pip-label">Click to expand</div>
 </div>
 
-<!-- ── Settings + Log + Screen (single drawer) ────────────── -->
 <div class="drawer-overlay" id="settings-overlay" onclick="toggleSettings()"></div>
 <div class="drawer" id="settings-drawer">
   <div class="drawer-header" style="padding: 0;">
@@ -716,14 +693,13 @@
       <div id="debug-tab-log"></div>
     </div>
     <div class="main-tab-content" data-tab="screen">
-      <div style="font-size:11px;color:var(--dim);margin-bottom:8px;">Captured screenshots:</div>
+      <div style="font-size:11px;color:var(--dim);margin-bottom:8px;">Captured screenshots — kept on this page only. This is a transcription view with no chat turn to attach them to; use the chat or dictate page to send a capture to the model.</div>
       <div class="screenshot-strip" id="screenshot-strip"></div>
     </div>
   </div>
 </div>
 
 
-<!-- ── History (left drawer) ──────────────────────────────── -->
 <div class="drawer-overlay" id="history-overlay" onclick="toggleHistory()"></div>
 <div class="drawer left" id="history-drawer">
   <div class="drawer-header">Previous Transcripts <button class="icon-btn" onclick="toggleHistory()" style="font-size:16px;">&times;</button></div>
@@ -738,36 +714,27 @@
 <div class="toast" id="toast"></div>
 
 <script>
-// Icons (monochrome, currentColor)
 const ICON_MIC_IDLE = '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>';
 const ICON_MIC_STOP = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
 const ICON_MIC_PROC = '<svg class="hourglass" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h12"/><path d="M6 22h12"/><path d="M6 2v5a6 6 0 0 0 12 0V2"/><path d="M6 22v-5a6 6 0 0 1 12 0v5"/></svg>';
-
-// State
 let isRecording = false;
-let isProcessing = false;   // stop sent, waiting for server 'stopped' (hourglass)
+let isProcessing = false;
 let recordingStartTime = null;
 let audioStream = null;
 let analyser = null;
 let audioContext = null;
 let scriptNode = null;
 let levelAnimFrame = null;
-
-let ws = null;              // WebSocket to server
-let lockedText = '';        // green: LLM finalized ("LLM Rewrite" column)
-let rawText = '';           // raw quality output, pre-LLM ("Transcript" column)
-let pendingText = '';       // gold: quality confirmed
-let fastTail = '';          // red: fast preview
-
-// Server reachability — probed on load and periodically. Mic disables when down.
+let ws = null;
+let lockedText = '';
+let rawText = '';
+let pendingText = '';
+let fastTail = '';
 let serverUp = true;
 
-// Screen
 let screenStream = null;
 let screenshots = [];
 let screenshotInterval = null;
-
-// LLM cleanup prompt (persisted)
 const LLM_PROMPT_KEY = 'portal_llm_prompt_v1';
 const DEFAULT_LLM_PROMPT = "You are a transcription cleanup assistant. Fix grammar, punctuation, formatting. Keep meaning the same. Remove filler words. Output only cleaned text.";
 function loadLlmPrompt() {
@@ -784,18 +751,14 @@ function resetLlmPrompt() {
   localStorage.setItem(LLM_PROMPT_KEY, DEFAULT_LLM_PROMPT);
 }
 document.addEventListener('DOMContentLoaded', loadLlmPrompt);
-
-// History
 const HISTORY_KEY = 'portal_history_v1';
 const HISTORY_LIMIT = 100;
 let sessionSavedToHistory = false;
-let currentEntryId = null;  // id of the history entry reflected in the final view (for edit sync)
+let currentEntryId = null;
 
-// Helpers
 function escHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 const PAGE_LOAD_TS = performance.now();
 function ts() {
-  // MM:ss.mmm since page load — more useful than wall-clock for session debugging
   const ms = performance.now() - PAGE_LOAD_TS;
   const totalSec = Math.floor(ms / 1000);
   const m = Math.floor(totalSec / 60);
@@ -812,13 +775,9 @@ function fmtTs(t) {
        + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 function elapsed() { return recordingStartTime ? (Date.now() - recordingStartTime) / 1000 : 0; }
-
-// Inline confirm: button morphs into [✓][×], tick on anti-accident side.
-// Outside-click / Escape cancels, Enter confirms.
-let inlineConfirmActive = null;  // { wrap, original, parent, restore }
+let inlineConfirmActive = null;
 const ICON_TICK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
 const ICON_X    = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-
 function dismissInlineConfirm() {
   if (!inlineConfirmActive) return;
   const { wrap, original, parent } = inlineConfirmActive;
@@ -841,21 +800,12 @@ function inlineConfirmKey(e) {
     if (tick) tick.click();
   }
 }
-
-/**
- * Replace `anchor` in the DOM with [✓][×]. The cancel × takes the original
- * position; the confirm ✓ appears on the side specified by opts.tickSide
- * ('left' default — anti-accident for left-of-center buttons).
- */
 function confirmInline(anchor, onYes, opts) {
   opts = opts || {};
   dismissInlineConfirm();
-
   const parent = anchor.parentNode;
   const wrap = document.createElement('span');
   wrap.className = 'inline-confirm';
-
-  // Clone the anchor to inherit class/size; strip ids and inline handlers.
   const tick = anchor.cloneNode(false);
   tick.removeAttribute('id');
   tick.removeAttribute('onclick');
@@ -863,8 +813,7 @@ function confirmInline(anchor, onYes, opts) {
   tick.innerHTML = ICON_TICK;
   tick.title = 'Confirm';
   tick.setAttribute('aria-label', 'Confirm');
-  tick.style.visibility = 'visible'; // override updateButtons hiding clear
-
+  tick.style.visibility = 'visible';
   const cancel = anchor.cloneNode(false);
   cancel.removeAttribute('id');
   cancel.removeAttribute('onclick');
@@ -873,16 +822,11 @@ function confirmInline(anchor, onYes, opts) {
   cancel.title = 'Cancel';
   cancel.setAttribute('aria-label', 'Cancel');
   cancel.style.visibility = 'visible';
-
-  // Tick on the anti-accident side; cancel lands at the original position.
   const tickSide = opts.tickSide || 'left';
   if (tickSide === 'left') { wrap.appendChild(tick); wrap.appendChild(cancel); }
   else                     { wrap.appendChild(cancel); wrap.appendChild(tick); }
-
   parent.replaceChild(wrap, anchor);
-
   inlineConfirmActive = { wrap, original: anchor, parent };
-
   tick.addEventListener('click', (e) => {
     e.stopPropagation();
     dismissInlineConfirm();
@@ -892,29 +836,23 @@ function confirmInline(anchor, onYes, opts) {
     e.stopPropagation();
     dismissInlineConfirm();
   });
-
-  // Defer so the click that triggered us doesn't immediately dismiss.
   setTimeout(() => {
     document.addEventListener('mousedown', inlineConfirmOutside, true);
     document.addEventListener('keydown', inlineConfirmKey);
   }, 0);
 }
-
 function showToast(msg, duration) {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), duration || 2000);
 }
-
 function debugLog(src, evt, detail, ms) {
   const div = document.createElement('div');
   div.className = 'debug-entry';
   div.innerHTML = `<span class="debug-ts">${ts()}</span><span class="debug-meta"><span class="debug-src ${src}">${src}</span><span class="debug-msevt"><span class="debug-ms">${ms != null ? ms + 'ms' : ''}</span><span class="debug-evt">${evt}</span></span></span><span class="debug-detail">${escHtml(String(detail))}</span>`;
   document.getElementById('debug-tab-log').prepend(div);
 }
-
-// UI toggles
 function openMainDrawer(tab) {
   document.getElementById('settings-drawer').classList.add('open');
   document.getElementById('settings-overlay').classList.add('open');
@@ -943,8 +881,6 @@ function toggleHistory() {
   document.getElementById('history-overlay').classList.toggle('open');
   if (open) renderHistory();
 }
-
-// History (localStorage)
 function loadHistory() {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; }
   catch (e) { return []; }
@@ -958,7 +894,6 @@ function saveSessionToHistory() {
   const text = (lockedText + ' ' + pendingText).replace(/\s+/g, ' ').trim() || fastTail.trim();
   if (!text || text.length < 5) return;
   const h = loadHistory();
-  // Dedupe with last entry
   if (h[0] && h[0].text === text) { sessionSavedToHistory = true; return; }
   const entry = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -973,7 +908,6 @@ function saveSessionToHistory() {
   currentEntryId = entry.id;
   renderHistory();
   debugLog('system', 'history', `Saved (${text.length} chars)`);
-  // Auto-summarize the freshly-saved entry
   summarizeEntry(entry.id);
 }
 function renderHistory() {
@@ -1016,14 +950,13 @@ function loadHistoryEntry(id) {
   const h = loadHistory();
   const entry = h.find(e => e.id === id);
   if (!entry) return;
-  // Non-destructive: current text was already auto-saved on stop.
   lockedText = entry.text;
   rawText = entry.text;
   pendingText = '';
   fastTail = '';
-  sessionSavedToHistory = true; // already in history
+  sessionSavedToHistory = true;
   currentEntryId = entry.id;
-  showFinalCompare();           // loaded entries use the editable compare view
+  showFinalCompare();
   toggleHistory();
   showToast(`Loaded ${entry.text.length} chars`, 1500);
 }
@@ -1076,21 +1009,14 @@ function summarizeEntry(id) {
   sws.onclose = () => { if (!done) finish(null, 'closed'); };
   setTimeout(() => { if (!done) finish(null, 'timeout'); }, 30000);
 }
-
-// Audio level meter
-let micPeak = 0;  // shared with viz for wave intensity
+let micPeak = 0;
 function updateLevel() {
   if (!isRecording) return;
   document.getElementById('elapsed-time').textContent = elapsed().toFixed(1) + 's';
   levelAnimFrame = requestAnimationFrame(updateLevel);
 }
-
-// Transcript rendering
 function renderTranscript() {
   const el = document.getElementById('transcript');
-  // Emit one span per state rather than one per word — browsers reflow far
-  // less when we swap short HTML fragments, and the per-word wrapping was
-  // pure cost (no per-word styling actually used).
   const parts = [];
   if (lockedText) {
     const paras = lockedText.split(/\n\n+/).map(p =>
@@ -1106,13 +1032,10 @@ function renderTranscript() {
   area.scrollTop = area.scrollHeight;
   updateButtons();
 }
-
 function updateButtons() {
   const hasText = !!(lockedText + pendingText + fastTail).trim();
   const micBtn = document.getElementById('btn-mic');
   micBtn.classList.toggle('primary', !hasText && !isRecording && serverUp);
-  // Disable mic when server is unreachable (but never mid-recording — let the
-  // user stop the in-flight session).
   micBtn.disabled = !serverUp && !isRecording;
   const clearBtn = document.querySelector('.action-btn.clear');
   if (clearBtn) {
@@ -1120,7 +1043,6 @@ function updateButtons() {
   }
   updateCopyButtons();
 }
-
 function updateCopyButtons() {
   document.querySelectorAll('.final-copy').forEach(btn => {
     const col = btn.closest('.final-col').dataset.col;
@@ -1128,7 +1050,6 @@ function updateCopyButtons() {
     btn.disabled = !ta.value.trim();
   });
 }
-
 function showFinalCompare() {
   const fc = document.getElementById('final-compare');
   const tr = document.getElementById('transcript');
@@ -1136,10 +1057,8 @@ function showFinalCompare() {
   document.getElementById('final-llm').value = (lockedText || rawText || '').trim();
   tr.style.display = 'none';
   fc.classList.add('visible');
-  setFinalTab('llm'); // default to LLM Rewrite on mobile
+  setFinalTab('llm');
 }
-
-// Final-view edits sync back into in-memory state + history entry.
 function syncFinalEdits() {
   lockedText = document.getElementById('final-llm').value;
   rawText    = document.getElementById('final-raw').value;
@@ -1150,7 +1069,6 @@ function persistFinalEdits() {
   const h = loadHistory();
   const e = h.find(x => x.id === currentEntryId);
   if (!e) return;
-  // Persist the richer version — prefer the LLM rewrite if it has content.
   const next = (lockedText || rawText || '').trim();
   if (next && next !== e.text) {
     e.text = next;
@@ -1171,23 +1089,19 @@ function hideFinalCompare() {
   tr.style.display = '';
 }
 
-// Recording (WebSocket streaming)
 async function toggleRecording() {
   const btn = document.getElementById('btn-mic');
-
   if (!isRecording) {
     isRecording = true;
     recordingStartTime = Date.now();
     sessionSavedToHistory = false;
     hideFinalCompare();
-    if (lockedText) lockedText += '\n\n'; // visual separator between sessions
+    if (lockedText) lockedText += '\n\n';
     if (rawText) rawText += '\n\n';
     pendingText = ''; fastTail = '';
     btn.classList.add('recording');
     btn.innerHTML = ICON_MIC_STOP;
     renderTranscript();
-
-    // Audio capture
     try {
       audioStream = await navigator.mediaDevices.getUserMedia({
         audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true }
@@ -1200,20 +1114,16 @@ async function toggleRecording() {
       btn.innerHTML = ICON_MIC_IDLE;
       return;
     }
-
     audioContext = new AudioContext({ sampleRate: 16000 });
     const source = audioContext.createMediaStreamSource(audioStream);
-
     analyser = audioContext.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.8;
     source.connect(analyser);
 
-    // WebSocket
     const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
     ws = new WebSocket(`${wsProto}://${location.host}`);
     ws.binaryType = 'arraybuffer';
-
     ws.onopen = () => {
       debugLog('system', 'ws', 'Connected to server');
       ws.send(JSON.stringify({
@@ -1227,7 +1137,6 @@ async function toggleRecording() {
         locked: lockedText
       }));
     };
-
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
       if (msg.t === 'state') {
@@ -1242,7 +1151,6 @@ async function toggleRecording() {
         debugLog('system', 'done', 'Server processing complete');
       }
     };
-
     ws.onerror = () => {
       debugLog('system', 'ws', 'WebSocket error');
       showToast('Connection error — check server', 4000);
@@ -1253,7 +1161,6 @@ async function toggleRecording() {
       debugLog('system', 'ws', 'Disconnected');
       if (isRecording) showToast('Server disconnected', 3000);
       if (isProcessing) {
-        // never received 'stopped' — recover to idle state
         isProcessing = false;
         document.getElementById('btn-mic').innerHTML = ICON_MIC_IDLE;
         saveSessionToHistory();
@@ -1261,12 +1168,8 @@ async function toggleRecording() {
         updateButtons();
       }
     };
-
-    // PCM capture → stream as Int16 over WebSocket
     scriptNode = audioContext.createScriptProcessor(4096, 1, 1);
     scriptNode.onaudioprocess = (e) => {
-      // No isRecording gate: after stop we keep capture alive briefly to
-      // flush the trailing buffer (holds the last word). Stops via disconnect().
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const f32 = e.inputBuffer.getChannelData(0);
       const i16 = new Int16Array(f32.length);
@@ -1278,13 +1181,10 @@ async function toggleRecording() {
     };
     source.connect(scriptNode);
     scriptNode.connect(audioContext.destination);
-
     updateLevel();
     debugLog('system', 'start', `Recording (sampleRate=${audioContext.sampleRate})`);
 
   } else {
-    // Stop: flip UI immediately, hold capture ~500ms so the trailing buffer
-    // (the one with the last word) drains before teardown.
     isRecording = false;
     btn.classList.remove('recording');
     btn.innerHTML = ICON_MIC_PROC;
@@ -1293,18 +1193,14 @@ async function toggleRecording() {
     document.getElementById('elapsed-time').textContent = elapsed().toFixed(1) + 's';
     micPeak = 0;
     if (levelAnimFrame) { cancelAnimationFrame(levelAnimFrame); levelAnimFrame = null; }
-
     const TAIL_FLUSH_MS = 500;
     setTimeout(() => {
       if (scriptNode) { scriptNode.disconnect(); scriptNode = null; }
       if (audioContext) { audioContext.close().catch(()=>{}); audioContext = null; }
       if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); }
       analyser = null;
-
-      // Copy what we have now, then wait for server to finalize
       copyText();
 
-      // Tell server to do final processing
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ t: 'stop' }));
         const origOnMsg = ws.onmessage;
@@ -1329,12 +1225,9 @@ async function toggleRecording() {
         updateButtons();
       }
     }, TAIL_FLUSH_MS);
-
     debugLog('system', 'stop', `Stopped at ${elapsed().toFixed(1)}s`);
   }
 }
-
-// Screen Share
 async function toggleScreenShare() {
   if (!screenStream) {
     try {
@@ -1354,7 +1247,6 @@ async function toggleScreenShare() {
     stopScreenShare();
   }
 }
-
 function stopScreenShare() {
   if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
   if (screenshotInterval) { clearInterval(screenshotInterval); screenshotInterval = null; }
@@ -1363,7 +1255,6 @@ function stopScreenShare() {
   document.getElementById('screen-pip').classList.remove('maximized');
   document.getElementById('btn-screen').classList.remove('active');
 }
-
 function captureScreenshot() {
   const video = document.getElementById('screen-video');
   if (!video.videoWidth) return;
@@ -1384,8 +1275,6 @@ function captureScreenshot() {
   document.getElementById('screen-pip-label').textContent = `${screenshots.length} captures`;
   debugLog('system', 'snap', `${canvas.width}x${canvas.height} ${sizeKB}KB`);
 }
-
-// Copy / Clear
 function copyText() {
   const text = (lockedText + ' ' + pendingText).replace(/\s+/g, ' ').trim() || fastTail;
   if (!text) { showToast('Nothing to copy'); return; }
@@ -1395,7 +1284,6 @@ function copyText() {
     debugLog('system', 'copy', `${text.length} chars`);
   });
 }
-
 function clearAll() {
   lockedText = ''; rawText = ''; pendingText = ''; fastTail = '';
   screenshots = [];
@@ -1406,7 +1294,6 @@ function clearAll() {
   document.getElementById('debug-tab-log').innerHTML = '';
   document.getElementById('screenshot-strip').innerHTML = '';
   if (!isRecording) document.getElementById('elapsed-time').textContent = '';
-  // While recording, also reset server-side state so the next chunk re-bases
   if (isRecording && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ t: 'clear' }));
     recordingStartTime = Date.now();
@@ -1415,7 +1302,6 @@ function clearAll() {
   updateButtons();
   debugLog('system', 'clear', 'Cleared');
 }
-
 function copyFromCol(col, btn) {
   const text = document.getElementById(col === 'raw' ? 'final-raw' : 'final-llm').value.trim();
   if (!text) { showToast('Nothing to copy'); return; }
@@ -1427,24 +1313,18 @@ function copyFromCol(col, btn) {
     debugLog('system', 'copy', `${col} ${text.length} chars`);
   });
 }
-
-// Keyboard
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.contentEditable === 'true') return;
   if (e.code === 'Space') { e.preventDefault(); toggleRecording(); }
   if (e.code === 'Escape') document.getElementById('screen-pip').classList.remove('maximized');
 });
-
-// Background Visualization (WebGL)
 (function() {
   const vc = document.getElementById('viz-canvas');
   const gl = vc.getContext('webgl') || vc.getContext('experimental-webgl');
   if (!gl) return;
-
   function resize() { vc.width = innerWidth; vc.height = innerHeight; gl.viewport(0, 0, vc.width, vc.height); }
   addEventListener('resize', resize); resize();
 
-  // Everything runs in the fragment shader — one fullscreen triangle, zero buffer uploads per frame
   const vSrc = 'attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}';
   const fSrc = `precision mediump float;
 uniform float uTime, uIntensity;
@@ -1468,35 +1348,27 @@ void main(){
   }
   gl_FragColor=vec4(vec3(.051,.067,.09)+tot,1.0);
 }`;
-
   function mk(s,t){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);return x;}
   const prog=gl.createProgram();
   gl.attachShader(prog,mk(vSrc,gl.VERTEX_SHADER));
   gl.attachShader(prog,mk(fSrc,gl.FRAGMENT_SHADER));
   gl.linkProgram(prog); gl.useProgram(prog);
-
   const uTime=gl.getUniformLocation(prog,'uTime');
   const uInt=gl.getUniformLocation(prog,'uIntensity');
   const uRes=gl.getUniformLocation(prog,'uRes');
-
-  // Single fullscreen triangle — uploaded once, never changes
   const buf=gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER,buf);
   gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
   const aP=gl.getAttribLocation(prog,'p');
   gl.enableVertexAttribArray(aP);
   gl.vertexAttribPointer(aP,2,gl.FLOAT,false,0,0);
-
   const tdBuf=new Uint8Array(256);
   let lastFrame=0, smoothPeak=0;
-
   function frame(now){
     requestAnimationFrame(frame);
-    const interval=20; // 50fps
+    const interval=20;
     if(now-lastFrame<interval)return;
     lastFrame=now;
-
-    // Read mic peak (only JS work per frame)
     if(analyser){
       analyser.getByteTimeDomainData(tdBuf);
       let pk=0;
@@ -1504,7 +1376,6 @@ void main(){
       micPeak=pk/128;
     }
     smoothPeak+=(micPeak-smoothPeak)*(micPeak>smoothPeak?0.5:0.08);
-
     gl.uniform1f(uTime,now*0.001);
     gl.uniform1f(uInt,isRecording?0.3+smoothPeak*2.2:0.2);
     gl.uniform2f(uRes,vc.width,vc.height);
@@ -1512,19 +1383,12 @@ void main(){
   }
   requestAnimationFrame(frame);
 })();
-
 document.getElementById('btn-mic').innerHTML = ICON_MIC_IDLE;
-
-// Wire final-view textarea edits back into in-memory state + history
 ['final-raw', 'final-llm'].forEach(id => {
   const el = document.getElementById(id);
   el.addEventListener('input', () => { syncFinalEdits(); updateCopyButtons(); });
   el.addEventListener('blur', persistFinalEdits);
 });
-
-// Server reachability probe — HEAD request on the page itself. If it fails
-// (offline, server crashed, network blip) we mark the server down, disable
-// the mic, and replace the centered hint with a "server is down" notice.
 function setServerStatus(up) {
   if (up === serverUp) return;
   serverUp = up;
@@ -1540,20 +1404,17 @@ async function probeServer() {
     setServerStatus(false);
   }
 }
-// Probe quickly while down (recover fast); slower while up (just keep tabs).
 (function probeLoop() {
   probeServer().finally(() =>
     setTimeout(probeLoop, serverUp ? 15000 : 3000));
 })();
 
-// Feature-detect screen share (viewport-independent).
 const HAS_DISPLAY_MEDIA = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 if (!HAS_DISPLAY_MEDIA) {
   document.getElementById('btn-screen')?.remove();
   document.querySelector('.main-tab[data-tab="screen"]')?.remove();
   document.querySelector('.main-tab-content[data-tab="screen"]')?.remove();
 }
-
 updateButtons();
 debugLog('system', 'init', 'Ready. Press Space or mic to start.');
 </script>

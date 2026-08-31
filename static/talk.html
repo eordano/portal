@@ -1,12 +1,6 @@
 <!doctype html>
-<!-- talk.html — talk + type agent chat (mobile-first).
 
-     Served by server.py; connects back to it over WebSocket with
-     ?intent=realtime&room=X. Voice input reuses portal-dictation.js against a
-     speaches realtime endpoint (configure via the gear panel). File access
-     appears automatically when a console bridge joins the same room:
 
-       node connect.mjs --server ws://<this host> --room <room> -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -76,7 +70,7 @@
     font-size: 17px; cursor: pointer;
   }
   #send { background: var(--accent); color: #0b0f14; border: none; }
-  #mic { position: static; } /* pd-mic is absolute by default; keep it in flow */
+  #mic { position: static; }
   #conn { font-size: 11px; color: var(--muted); text-align: center; padding: 2px 0; }
 </style>
 </head>
@@ -117,14 +111,10 @@
   <textarea id="input" rows="1" placeholder="Message…" enterkeyhint="send"></textarea>
   <button id="send" aria-label="Send">➤</button>
 </footer>
-<!-- Deployment defaults (dictation endpoint, agent model) injected by the
-     server so voice + chat work with no setup. Runs before the module below. -->
-<script src="portal-defaults.js"></script>
+<script src="portal-defaults.js">
+</script>
 <script type="module">
 const CFG_KEY = 'pd-talk-config-v1';
-// Precedence: built-in fallback < server defaults (this deployment's live
-// endpoints) < the user's saved settings. So the mic works out of the box,
-// but anything set in the ⚙ panel still wins.
 const SERVER_DEFAULTS = window.__PORTAL_DEFAULTS || {};
 const cfg = { url: '', model: '', room: 'default',
               agentApi: '', agentHost: '', agentModel: '', agentKey: '',
@@ -132,7 +122,6 @@ const cfg = { url: '', model: '', room: 'default',
               ...JSON.parse(localStorage.getItem(CFG_KEY) || '{}') };
 const qs = new URLSearchParams(location.search);
 if (qs.get('room')) cfg.room = qs.get('room');
-
 const $ = (id) => document.getElementById(id);
 $('room').textContent = '#' + cfg.room;
 $('cfg-url').value = cfg.url; $('cfg-model').value = cfg.model; $('cfg-room').value = cfg.room;
@@ -142,8 +131,6 @@ $('gear').onclick = () => {
   const s = $('settings');
   s.setAttribute('data-open', s.getAttribute('data-open') === 'true' ? 'false' : 'true');
 };
-// Push the agent-endpoint overrides to the server for this room. `key` is
-// always included so clearing it in the UI reverts the server to its env key.
 function sendAgentConfig() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   ws.send(JSON.stringify({ t: 'config', api: cfg.agentApi, host: cfg.agentHost,
@@ -159,10 +146,8 @@ $('cfg-save').onclick = () => {
   localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
   const newRoom = $('cfg-room').value.trim() || 'default';
   if (newRoom !== cfg.room) { location.search = '?room=' + encodeURIComponent(newRoom); return; }
-  sendAgentConfig();  // same room: apply without reload
+  sendAgentConfig();
 };
-
-// ---- chat log ------------------------------------------------------------
 const log = $('log');
 function add(role, text) {
   const el = document.createElement('div');
@@ -185,8 +170,6 @@ function setTyping(on) {
   if (on && !typingEl) { typingEl = add('assistant', '…'); typingEl.classList.add('typing'); }
   if (!on && typingEl) { typingEl.remove(); typingEl = null; }
 }
-
-// ---- websocket to the agent ------------------------------------------------
 let ws = null, retry = 0;
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -210,6 +193,10 @@ function connect() {
     } else if (msg.t === 'chat_final') {
       setTyping(false);
       add('assistant', msg.text || '(empty reply)');
+    } else if (msg.t === 'chat_warming') {
+      note(`⏳ model server starting — ${msg.e || 'loading its models'}`);
+    } else if (msg.t === 'chat_retry') {
+      note(`↻ retrying — ${msg.e || 'the model server failed mid-reply'}`);
     } else if (msg.t === 'chat_err') {
       setTyping(false);
       add('error', msg.e || 'error');
@@ -220,8 +207,6 @@ function connect() {
   };
 }
 connect();
-
-// ---- composer --------------------------------------------------------------
 const input = $('input');
 function send() {
   const text = input.value.trim();
@@ -239,8 +224,6 @@ input.addEventListener('input', () => {
   input.style.height = 'auto';
   input.style.height = Math.min(120, input.scrollHeight) + 'px';
 });
-
-// ---- dictation (talk) -------------------------------------------------------
 if (cfg.url) {
   const { attachDictation } = await import('./portal-dictation.js');
   const micBtn = $('mic');

@@ -1,98 +1,7 @@
-/* portal-dictation.js — drop-in live-dictation widget (single file).
- *
- * Attaches a mic button to any <input>, <textarea>, or [contenteditable] and
- * streams live transcription from a speaches server (OpenAI-Realtime-compatible
- * /v1/realtime?intent=transcription WebSocket). No build, no deps, no backend.
- *
- *   import { attachDictation } from './portal-dictation.js';
- *   attachDictation(document.querySelector('textarea'), {
- *     url: 'wss://speaches.local/v1/realtime?intent=transcription',
- *   });
- *
- * # API
- *   attachDictation(target, options) -> controller   // button + toast + text writes
- *   createDictation(options)         -> controller   // headless; pure audio+WS+callbacks
- *
- *   target: HTMLInputElement | HTMLTextAreaElement | [contenteditable].
- *           Caret/selection honored — text inserted at caret.
- *
- *   options (only `url` is required):
- *     url, apiKey, model, language      — speaches connection
- *     turnDetection                     — { threshold, silence_duration_ms, prefix_padding_ms }
- *     retries (1), retryDelay (400)     — auto-retry on busy/transient mic errors
- *     recordAudio (false)               — retain int16 PCM @ 24k (~2.9MB/min)
- *     wordTimestamps (false)            — post-hoc rescore each utterance for
- *                                         {word,start,end} (needs recordAudio;
- *                                         doubles Whisper cost)
- *     transcriptionUrl                  — batch endpoint; else derived from url
- *     mobile                            — see BACKGROUNDING; `false` disables
- *     hotkey                            — 'Alt+D', 'Space', 'Ctrl+Shift+M', …
- *     anchor                            — 'top-right'(default) | 'top-left' |
- *                                         'bottom-right' | 'bottom-left' |
- *                                         'inside-right' | 'inside-left' | 'none'
- *     button (true|HTMLElement|false)   — auto-render | reuse yours | headless
- *     toast (true|false)                — built-in error/info toast
- *     injectStyles (true)               — bundled CSS
- *     messages                          — copy overrides, e.g. { denied: '…' }
- *     onState, onPartial, onFinal(text, audio?), onWords(words, audio),
- *     onError({code,message,retryable,error}), onPermissionChange(state)
- *
- *   controller:
- *     start(), stop(), toggle(), detach(), state, permission, audioContext
- *     getSessionPcm/Wav(), getLastUtterancePcm/Wav/Words/Segments(),
- *     clearRecording()
- *     attachDictation also: showToast(kind,text,action?), hideToast()
- *
- *   state: idle | connecting | listening | speaking | committing |
- *          paused-no-audio | paused-muted | error
- *
- * # CSS (all CSS custom properties, defaults baked in)
- * Override on any ancestor of .pd-mic; use :root for global scope (the default
- * button lives at document.body level).
- *
- *   --pd-size (36px)   --pd-radius (50%)   --pd-bg (#1f2937)   --pd-fg (#e5e7eb)
- *   --pd-border        --pd-shadow         --pd-accent (#60a5fa)
- *   --pd-recording-bg (#dc2626)   --pd-recording-fg (#fff)
- *   --pd-pulse (1 — set 0 to disable)   --pd-offset (8px)   --pd-z (9999)
- *   --pd-transition    --pd-pending-bg   --pd-pending-color
- *   --pd-toast-* (bg, fg, border, radius, shadow, padding, max-width, font)
- *
- * Target: `.pd-mic[data-state=…][data-recording=true|false]`,
- *         `.pd-pending` (live partial span in contenteditable),
- *         `.pd-toast[data-kind=info|error]`.
- *
- * Recipes:
- *   :root { --pd-accent: #10b981; --pd-recording-bg: #ef4444; }     // brand
- *   :root { --pd-size: 44px; --pd-radius: 8px; --pd-pulse: 0; }      // bigger/quiet
- *   attachDictation(el, { url, anchor: 'inside-right' });            // floating in
- *       textarea { padding-right: 52px; }                             // avoid overlap
- *   attachDictation(el, { url, anchor: 'none' });                    // toolbar-inline
- *       .pd-mic { position: static; } myToolbar.appendChild(.pd-mic);
- *   attachDictation(el, { url, button: myButton });                  // reuse button
- *   attachDictation(el, { url, button: false });                     // headless UI
- *   attachDictation(el, { url, injectStyles: false });               // ship your CSS
- *   @media (max-width:600px) { :root { --pd-size: 48px; } }           // touch
- *
- * # Backgrounding (mobile + desktop)
- * Browser behavior diverges: Firefox keeps recording in background; Chrome
- * Android / iOS Safari suspend the audio graph. The widget never proactively
- * stops on visibility=hidden (would break Firefox). A heartbeat watchdog
- * detects when audio frames stall (>1.5s) and flips to 'paused-no-audio';
- * next incoming frame (or AudioContext.resume() on return) flips back.
- *
- *   mobile: { keepAwake: true, mediaSession: true,
- *             mediaTitle: 'Dictating', mediaArtist: undefined }
- *
- * # Performance
- *   - AudioWorklet off main thread → transferable Int16 ArrayBuffers (zero copy)
- *   - Native rate → 24kHz via stride decimation inside the worklet
- *   - Base64 in 8KB slices (avoids btoa stack overflow)
- *   - Backpressure: drop chunks when ws.bufferedAmount > 64KB
- *   - DOM writes coalesced via rAF; CSS `contain: layout`, compositor-only anim
- *   - detach() removes every listener (SPA-safe)
- *
- * Browsers: Chromium 79+, Firefox 76+, Safari 14.1+. Secure context required.
- */
+// Live-dictation widget: attachDictation(target, { url }) mounts a mic button,
+// createDictation(options) is the headless form. Options, controller, events and
+// CSS custom properties are documented in README.md.
+
 
 const CLASS_ROOT     = 'pd-root';
 const CLASS_MIC      = 'pd-mic';
@@ -100,7 +9,6 @@ const CLASS_PENDING  = 'pd-pending';
 const CLASS_TOAST    = 'pd-toast';
 const STYLE_ID       = 'pd-styles';
 
-// Default user-facing messages. Override any subset via opts.messages.
 const DEFAULT_MESSAGES = {
   denied:    'Microphone access is blocked. Click the lock icon in the address bar to allow.',
   dismissed: 'Microphone prompt dismissed. Click the mic again to retry.',
@@ -110,32 +18,20 @@ const DEFAULT_MESSAGES = {
   insecure:  'Microphone requires a secure (https://) context.',
   network:   'Connection failed. Retrying…',
   unknown:   'Could not start dictation.',
-  // Mobile / backgrounding copy.
   pausedNoAudio: 'Audio paused — return to this tab to resume.',
   pausedMuted:   'Microphone was taken by another app.',
   resumed:       'Resumed.',
 };
 
-// Default Silero turn-detection. Conservative — favors stability over speed.
-const DEFAULT_TURN = { threshold: 0.6, silence_duration_ms: 350, prefix_padding_ms: 300 };
+const DEFAULT_TURN = { threshold: 0.5, silence_duration_ms: 800, prefix_padding_ms: 400 };
 
-// Target 24kHz PCM16 for speaches. Default flush: 100ms @ 24k = 2400 samples.
-// Override per-instance via opts.flushSamples. Practical range: 2400-12000.
-// Bigger = fewer WS frames (less JSON/base64 overhead) but higher first-partial
-// latency. Speaches re-transcribes partials every ~500ms; staying under 12000
-// (500ms) keeps our chunking below the server's partial cadence.
 const TARGET_SR      = 24000;
 const DEFAULT_FLUSH_SAMPLES = 2400;
-// Drop new audio chunks if the socket is this far behind — see PERFORMANCE NOTES.
 const BP_THRESHOLD   = 64 * 1024;
-// States where a session is underway: toggle() stops, the button shows red.
 const ACTIVE_STATES = new Set([
   'connecting', 'listening', 'speaking', 'committing', 'paused-no-audio', 'paused-muted',
 ]);
 
-// Stylesheet (idempotent). Defaults baked into var(--x, default) fallbacks
-// so the widget renders with zero consumer CSS; any ancestor of .pd-mic can
-// override by declaring the variable there (use :root for global scope).
 const CSS = `
 .${CLASS_ROOT} { display: contents; /* scope marker, doesn't perturb layout */ }
 
@@ -250,9 +146,6 @@ function injectStyles() {
   document.head.appendChild(style);
 }
 
-// AudioWorklet, shipped inline as a string loaded via Blob URL so this stays
-// a single file. Decimates native rate -> TARGET_SR via stride, converts to
-// Int16, transfers the buffer (zero copy).
 const WORKLET_SRC = `
 class PDProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -298,13 +191,11 @@ registerProcessor('pd-processor', PDProcessor);
 
 let _workletURL = null;
 function workletURL() {
-  // One Blob URL cached page-wide.
   if (_workletURL) return _workletURL;
   _workletURL = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
   return _workletURL;
 }
 
-// WAV encoder: 44-byte RIFF header + raw PCM @ TARGET_SR, mono, signed 16-bit.
 function encodeWav(pcmBytes, sampleRate = TARGET_SR) {
   const n = pcmBytes.byteLength;
   const header = new ArrayBuffer(44);
@@ -321,7 +212,6 @@ function writeAscii(view, offset, s) {
   for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
 }
 
-// Concatenate an array of Uint8Array chunks into one Uint8Array.
 function concatBytes(chunks) {
   let total = 0;
   for (const c of chunks) total += c.byteLength;
@@ -331,7 +221,6 @@ function concatBytes(chunks) {
   return out;
 }
 
-// Base64 in 8KB slices (btoa of huge strings overflows the call stack).
 function bufToBase64(buf) {
   const bytes = new Uint8Array(buf);
   let s = '';
@@ -342,11 +231,6 @@ function bufToBase64(buf) {
   return btoa(s);
 }
 
-// Text-target adapter for <input>, <textarea>, contenteditable. Tracks a
-// pending range; replaces on each partial; commits on final. On first
-// partial of a new utterance, prepends a separator (default ' ') if the
-// preceding char isn't already whitespace — so "Hello" + "world" come out
-// as "Hello world" rather than "Helloworld".
 function makeTextTarget(el, opts = {}) {
   const isFormControl = (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT');
   const isEditable = el.isContentEditable;
@@ -356,13 +240,9 @@ function makeTextTarget(el, opts = {}) {
   }
 
   if (isFormControl) {
-    // State: anchor = where the current utterance's partial range starts.
-    // length = how many characters are currently pending (will be replaced).
     let anchor = null;
     let pendingLen = 0;
 
-    // Anchor the new utterance at the caret (or end of value), inserting
-    // SEP first if the preceding char isn't whitespace.
     function setAnchor() {
       anchor = el.selectionStart ?? el.value.length;
       if (SEP && anchor > 0 && !/\s/.test(el.value[anchor - 1])) {
@@ -378,15 +258,11 @@ function makeTextTarget(el, opts = {}) {
       el.value = before + text + after;
       pendingLen = text.length;
       const caret = anchor + pendingLen;
-      // Preserve caret at end of pending text (common case: user wants to
-      // keep dictating). If they moved the cursor, respect that.
       try { el.setSelectionRange(caret, caret); } catch {}
       el.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
     function commit(finalText) {
-      // Already present in the buffer from the last partial — just advance
-      // the anchor past it and reset length.
       if (anchor === null) {
         setAnchor();
         const before = el.value.slice(0, anchor);
@@ -394,7 +270,6 @@ function makeTextTarget(el, opts = {}) {
         el.value = before + finalText + after;
         el.dispatchEvent(new Event('input', { bubbles: true }));
       } else if (finalText !== el.value.slice(anchor, anchor + pendingLen)) {
-        // Final text differs from last partial — rewrite the range.
         const before = el.value.slice(0, anchor);
         const after = el.value.slice(anchor + pendingLen);
         el.value = before + finalText + after;
@@ -420,8 +295,6 @@ function makeTextTarget(el, opts = {}) {
     return { writePartial, commit, abort };
   }
 
-  // contenteditable path. Track a single <span.pd-pending> that we keep
-  // rewriting. On commit we unwrap it (replace span with its text node).
   let span = null;
 
   function ensureSpan() {
@@ -432,7 +305,6 @@ function makeTextTarget(el, opts = {}) {
     if (sel && sel.rangeCount && el.contains(sel.anchorNode)) {
       const range = sel.getRangeAt(0);
       range.deleteContents();
-      // Prepend SEP if content preceding the caret doesn't end in whitespace.
       if (SEP) {
         const before = range.cloneRange();
         before.selectNodeContents(el);
@@ -456,7 +328,6 @@ function makeTextTarget(el, opts = {}) {
   function writePartial(text) {
     ensureSpan();
     span.textContent = text;
-    // Keep caret just after span so the user's next keystroke lands sensibly.
     const sel = window.getSelection();
     if (sel) {
       const range = document.createRange();
@@ -474,11 +345,9 @@ function makeTextTarget(el, opts = {}) {
     } else if (span.textContent !== finalText) {
       span.textContent = finalText;
     }
-    // Unwrap: replace span with its child text node.
     const parent = span.parentNode;
     const text = document.createTextNode(span.textContent || '');
     parent.replaceChild(text, span);
-    // Restore caret at end of inserted text.
     const sel = window.getSelection();
     if (sel) {
       const range = document.createRange();
@@ -497,7 +366,6 @@ function makeTextTarget(el, opts = {}) {
   return { writePartial, commit, abort };
 }
 
-// Default mic button with inline SVG. Kept separate so callers can replace.
 
 const MIC_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>`;
 
@@ -513,18 +381,12 @@ function makeButton() {
 }
 
 function positionButton(btn, target, anchor) {
-  // All positioning is via absolute coords on a wrapper anchored to the
-  // target's offsetParent. The user can override by setting position: static
-  // on .pd-mic (see CSS-CUSTOMIZATION / full custom positioning).
   if (anchor === 'none') { btn.style.position = 'static'; return; }
   const t = target.getBoundingClientRect();
-  // We place the button relative to the page (fixed positioning) so it stays
-  // glued to the target regardless of the target's containing block. For
-  // scroll-tracking we re-measure on scroll/resize.
   btn.style.position = 'fixed';
   const offset = parseFloat(getComputedStyle(btn).getPropertyValue('--pd-offset')) || 8;
   const size   = parseFloat(getComputedStyle(btn).getPropertyValue('--pd-size'))   || 36;
-  const pad    = 6; // small inset for 'inside-*' anchors
+  const pad    = 6;
   let top, left;
   switch (anchor) {
     case 'top-left':     top = t.top - size - offset; left = t.left; break;
@@ -539,7 +401,6 @@ function positionButton(btn, target, anchor) {
   btn.style.left = `${Math.round(left)}px`;
 }
 
-// Hotkey matching — "Alt+D", "Space", "Ctrl+Shift+M", etc.
 
 function matchHotkey(e, spec) {
   if (!spec) return false;
@@ -556,9 +417,6 @@ function matchHotkey(e, spec) {
   return k === key;
 }
 
-// getUserMedia DOMException -> { code, message, retryable, error }.
-// NotAllowedError is ambiguous (denied vs dismissed) — resolved later via the
-// Permissions API re-query in openMicWithRetry().
 function classifyError(err) {
   if (!err) return { code: 'unknown', message: 'Unknown error', retryable: false, error: null };
   const name = err.name || '';
@@ -570,21 +428,15 @@ function classifyError(err) {
   if (name === 'TrackStartError')   return { code: 'busy',      message: msg, retryable: true,  error: err };
   if (name === 'AbortError')        return { code: 'transient', message: msg, retryable: true,  error: err };
   if (name === 'SecurityError')     return { code: 'insecure',  message: msg, retryable: false, error: err };
-  // WS / network errors reach here with arbitrary shapes.
   if (err.__pdWS) return { code: 'network', message: msg, retryable: true, error: err };
   return { code: 'unknown', message: msg, retryable: false, error: err };
 }
 
-// Headless core — `createDictation`. Pure audio + WS + callbacks, no DOM
-// beyond AudioContext internals. See the top-of-file comment for full option
-// docs; onFinal(text, audio?) fires once per utterance with a {pcm,wav,
-// sampleRate} audio arg when recordAudio is true.
 export function createDictation(opts = {}) {
   if (!opts.url) throw new Error('[portal-dictation] opts.url is required');
 
   const retries = opts.retries ?? 1;
   const retryDelay = opts.retryDelay ?? 400;
-  // mobile: false disables; {...} merges into defaults.
   const mobileCfg = opts.mobile === false ? null : {
     keepAwake: true, resumeOnVisible: true, mediaSession: true,
     mediaTitle: 'Dictating', mediaArtist: undefined,
@@ -596,11 +448,8 @@ export function createDictation(opts = {}) {
   let permStatus = null, permissionState = 'unknown';
 
   let wakeLock = null, visibilityHandler = null, trackMuteHandler = null, trackUnmuteHandler = null;
-  let rtcClose = null; // set when useWebRTC:true; called on stop().
+  let rtcClose = null;
 
-  // sessionChunks: whole session; utteranceChunks: speech_started..completed.
-  // Uint8Array slices of transferred worklet buffers (int16 @ TARGET_SR).
-  // Gated on opts.recordAudio so memory stays bounded by default.
   const sessionChunks = [];
   let utteranceChunks = [];
   let lastUtterance = null;
@@ -608,21 +457,17 @@ export function createDictation(opts = {}) {
   const setState = (s) => { state = s; opts.onState && opts.onState(s); };
   const emitError = (info) => { opts.onError && opts.onError(info); };
 
-  // Mobile helpers: wake lock, visibility, track mute/unmute, media session.
-  // See top-of-file BACKGROUNDING section for rationale.
   async function acquireWakeLock() {
     if (!mobileCfg?.keepAwake || !('wakeLock' in navigator)) return;
     try {
       wakeLock = await navigator.wakeLock.request('screen');
       wakeLock.addEventListener?.('release', () => { wakeLock = null; });
-    } catch { /* non-fatal: screen may sleep, recording continues */ }
+    } catch { /* non-fatal */ }
   }
   function releaseWakeLock() {
     if (wakeLock) { try { wakeLock.release(); } catch {} wakeLock = null; }
   }
 
-  // Do NOT stop on visibility=hidden (breaks Firefox). On visible, try to
-  // resume the AudioContext — required on iOS after its auto-suspend.
   function installVisibilityListener() {
     if (visibilityHandler) return;
     visibilityHandler = async () => {
@@ -637,8 +482,6 @@ export function createDictation(opts = {}) {
     visibilityHandler = null;
   }
 
-  // Heartbeat watchdog: worklet posts ~10 msgs/s. No msg for STALL_MS ->
-  // state flips to 'paused-no-audio'. Next msg auto-clears back to listening.
   const STALL_MS = 1500;
   const CHECK_MS = 500;
   let lastAudioAt = 0;
@@ -665,7 +508,6 @@ export function createDictation(opts = {}) {
     return s === 'listening' || s === 'speaking' || s === 'committing' || s === 'paused-no-audio';
   }
 
-  // Track mute/unmute: OS mic interruptions (headset unplug, another app).
   function installTrackListeners(track) {
     trackMuteHandler   = () => { if (state !== 'idle') setState('paused-muted'); };
     trackUnmuteHandler = () => { if (state === 'paused-muted') setState('listening'); };
@@ -673,7 +515,6 @@ export function createDictation(opts = {}) {
     track.addEventListener('unmute', trackUnmuteHandler);
   }
 
-  // MediaSession: lock-screen metadata + hint to OS that we're doing media.
   function installMediaSession() {
     if (!mobileCfg?.mediaSession || !('mediaSession' in navigator)) return;
     try {
@@ -699,14 +540,6 @@ export function createDictation(opts = {}) {
     } catch {}
   }
 
-  // ---- Word timestamps (batch-endpoint rescoring) -----------------------
-  //
-  // Speaches' realtime WS drops timestamp data before emitting events, so
-  // there's no way to get word-level timing from the live stream. If the
-  // caller wants timestamps, we re-upload the just-captured utterance WAV
-  // to /v1/audio/transcriptions with `timestamp_granularities[]=word`.
-  // One extra Whisper pass per utterance, but it produces the full OpenAI
-  // verbose_json shape: { text, words:[{word,start,end}], segments:[...] }.
   function deriveTranscriptionUrl() {
     if (opts.transcriptionUrl) return opts.transcriptionUrl;
     try {
@@ -732,13 +565,9 @@ export function createDictation(opts = {}) {
     return res.json();
   }
 
-  // Shared server-event handler for both transports (WS message and RTC
-  // DataChannel). The event schema is identical; only the transport differs.
   function handleServerEvent(msg) {
     switch (msg.type) {
       case 'input_audio_buffer.speech_started':
-        // Fresh utterance buffer. Prefix_padding_ms is server-side; for
-        // pre-speech audio use the whole-session recording instead.
         utteranceChunks = [];
         setState('speaking');
         break;
@@ -757,8 +586,6 @@ export function createDictation(opts = {}) {
           audio = { pcm, wav, sampleRate: TARGET_SR, words: null, segments: null };
           lastUtterance = audio;
         }
-        // onFinal fires once per utterance; word timestamps arrive via
-        // separate onWords callback so onFinal signature stays stable.
         opts.onFinal && opts.onFinal(t, audio);
         utteranceChunks = [];
         setState('listening');
@@ -775,14 +602,6 @@ export function createDictation(opts = {}) {
         break;
       }
       case 'error': {
-        // A server `error` frame is only fatal if it tears down the socket —
-        // the `close` handler covers that. Some realtime servers emit
-        // non-fatal protocol warnings (e.g. rejecting an unknown session.update
-        // field, or an intent-mode notice) mid-stream while transcripts keep
-        // flowing; flipping to 'error' here would discard a perfectly good
-        // utterance. So report it, but only surface the error state before we
-        // ever started transcribing (i.e. still connecting/listening with no
-        // audio yet). Once speech is flowing, stay live.
         const msgText = msg.error?.message || 'realtime error';
         emitError({ code: 'network', message: msgText, retryable: false, error: null });
         if (state === 'connecting') setState('error');
@@ -800,7 +619,7 @@ export function createDictation(opts = {}) {
         permissionState = permStatus.state;
         opts.onPermissionChange && opts.onPermissionChange(permissionState);
       };
-    } catch { /* Firefox historically rejected 'microphone'; fine to no-op */ }
+    } catch { /* non-fatal */ }
   }
 
 
@@ -809,20 +628,11 @@ export function createDictation(opts = {}) {
       const protocols = opts.apiKey
         ? ['openai-beta.realtime-v1', `openai-insecure-api-key.${opts.apiKey}`]
         : undefined;
-      // Speaches' /v1/realtime WS endpoint requires ?model=... at connect
-      // time even in transcription-only mode (FastAPI declared param).
-      // Append if the caller didn't already include it.
       let url = opts.url;
       if (opts.model && !/[?&]model=/.test(url)) {
         url += (url.includes('?') ? '&' : '?') + 'model=' + encodeURIComponent(opts.model);
       }
       const s = new WebSocket(url, protocols);
-      // The realtime protocol is JSON-over-text, but some servers deliver each
-      // event as a *binary* frame instead of a text frame. Ask for binary as
-      // ArrayBuffer so we can decode it synchronously (a Blob would force an
-      // async .text() and reorder events); the message handler below decodes
-      // both. Without this, binary frames arrive as Blobs, JSON.parse throws,
-      // and every transcription event is silently dropped.
       s.binaryType = 'arraybuffer';
       s.addEventListener('open', () => {
         s.send(JSON.stringify({
@@ -839,7 +649,6 @@ export function createDictation(opts = {}) {
         const err = new Error('WebSocket error'); err.__pdWS = true; reject(err);
       });
       s.addEventListener('close', () => {
-        // Don't overwrite intentional paused-* states or a surfaced error.
         const keep = (state === 'idle' || state === 'error' ||
                       state === 'paused-no-audio' || state === 'paused-muted');
         if (!keep) setState('idle');
@@ -854,7 +663,6 @@ export function createDictation(opts = {}) {
     });
   }
 
-  // ---- Mic: one attempt + retry loop ------------------------------------
   async function openMicOnce() {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -870,13 +678,12 @@ export function createDictation(opts = {}) {
     workletNode.port.onmessage = (ev) => {
       noteAudioActivity();
       if (opts.recordAudio) {
-        // Clone so we retain bytes after the transfer returns.
         const bytes = new Uint8Array(ev.data.slice(0));
         sessionChunks.push(bytes);
         if (state === 'speaking') utteranceChunks.push(bytes);
       }
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      if (ws.bufferedAmount > BP_THRESHOLD) return; // backpressure: drop
+      if (ws.bufferedAmount > BP_THRESHOLD) return;
       ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: bufToBase64(ev.data) }));
     };
     micSource.connect(workletNode);
@@ -887,7 +694,6 @@ export function createDictation(opts = {}) {
       try { await openMicOnce(); return; }
       catch (e) {
         const info = classifyError(e);
-        // Disambiguate NotAllowedError: 'prompt' = user dismissed, 'denied' = hard block.
         if (info.code === 'denied' && navigator.permissions?.query) {
           try {
             const s = await navigator.permissions.query({ name: 'microphone' });
@@ -918,10 +724,6 @@ export function createDictation(opts = {}) {
         return;
       }
       if (opts.useWebRTC) {
-        // WebRTC transport: browser does Opus + congestion control, DataChannel
-        // carries the same OpenAI-Realtime event schema. See "WebRTC transport"
-        // section for the full setup. recordAudio and watchdog are no-ops in
-        // this mode — audio leaves via the peer connection, not the worklet.
         rtcClose = await openWebRTCTransport(opts, {
           dispatch: (msg) => handleServerEvent(msg),
           onError: (info) => { emitError(info); setState('error'); },
@@ -939,8 +741,6 @@ export function createDictation(opts = {}) {
       setState('listening');
     } catch (info) {
       emitError(info && info.code ? info : classifyError(info));
-      // Tear down without stop(): stop() would flip state to 'idle' and
-      // erase the 'error' the UI needs to show.
       stopWatchdog();
       await stopInternal();
       removeVisibilityListener();
@@ -948,7 +748,6 @@ export function createDictation(opts = {}) {
     }
   }
 
-  // Teardown that doesn't touch state (used by stop(), which sets 'idle' itself).
   async function stopInternal() {
     if (rtcClose) { try { await rtcClose(); } catch {} rtcClose = null; }
     try { workletNode && workletNode.disconnect(); } catch {}
@@ -1007,8 +806,6 @@ export function createDictation(opts = {}) {
     start, stop, toggle, detach,
     get state() { return state; },
     get permission() { return permissionState; },
-    // Escape hatch for advanced use (and for tests that need to simulate
-    // suspension). Null until start() has run; becomes null again after stop().
     get audioContext() { return ac; },
     getSessionPcm, getSessionWav,
     getLastUtterancePcm, getLastUtteranceWav,
@@ -1017,7 +814,6 @@ export function createDictation(opts = {}) {
   };
 }
 
-// UI wrapper: createDictation + mic button + toast + text-target + hotkey.
 export function attachDictation(target, opts = {}) {
   if (!target) throw new Error('[portal-dictation] target is required');
   if (opts.injectStyles !== false) injectStyles();
@@ -1027,7 +823,6 @@ export function attachDictation(target, opts = {}) {
   const showToasts = opts.toast !== false;
   const messages = { ...DEFAULT_MESSAGES, ...(opts.messages || {}) };
 
-  // Button: auto-render (default), reuse user-supplied, or false for headless.
   let btn = null, ownsButton = false;
   if (opts.button === false) {
     btn = null;
@@ -1042,7 +837,6 @@ export function attachDictation(target, opts = {}) {
     ownsButton = true;
   }
 
-  // Toast: created lazily on first error; `data-visible` drives the fade.
   let toastEl = null, toastTimer = null;
   function ensureToast() {
     if (toastEl) return toastEl;
@@ -1058,7 +852,6 @@ export function attachDictation(target, opts = {}) {
     if (!showToasts) return;
     const t = ensureToast();
     t.setAttribute('data-kind', kind);
-    // XSS-safe: avoid innerHTML for arbitrary messages.
     t.textContent = '';
     const body = document.createElement('span');
     body.textContent = text;
@@ -1079,7 +872,6 @@ export function attachDictation(target, opts = {}) {
     x.addEventListener('click', hideToast);
     t.appendChild(x);
     positionToast();
-    // Double-rAF so the CSS transition actually plays (not a 0→1 jump).
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (toastEl) toastEl.setAttribute('data-visible', 'true');
     }));
@@ -1095,14 +887,12 @@ export function attachDictation(target, opts = {}) {
     const r = btn.getBoundingClientRect();
     const tw = toastEl.offsetWidth || 300;
     toastEl.style.position = 'fixed';
-    // Anchored below the button, right-aligned, clamped to viewport.
     const top = Math.min(window.innerHeight - 80, r.bottom + 8);
     const left = Math.max(8, Math.min(window.innerWidth - tw - 8, r.right - tw));
     toastEl.style.top  = `${Math.round(top)}px`;
     toastEl.style.left = `${Math.round(left)}px`;
   }
 
-  // rAF-coalesced partial writes so we never touch DOM faster than 60fps.
   let rafId = 0, lastPartial = '';
   function schedulePartial(text) {
     lastPartial = text;
@@ -1129,7 +919,7 @@ export function attachDictation(target, opts = {}) {
     },
     onPartial: (t) => { schedulePartial(t); opts.onPartial && opts.onPartial(t); },
     onFinal:   (t, audio) => {
-      cancelPartial(); // a queued partial must not resurrect pending text after commit
+      cancelPartial();
       textTarget.commit(t);
       opts.onFinal && opts.onFinal(t, audio);
     },
@@ -1202,15 +992,13 @@ export function attachDictation(target, opts = {}) {
     getLastUtteranceWords: core.getLastUtteranceWords,
     getLastUtteranceSegments: core.getLastUtteranceSegments,
     clearRecording: core.clearRecording,
-    showToast,   // exposed so callers can reuse the toast for their own messages
+    showToast,
     hideToast,
   };
 }
 
 export default attachDictation;
 
-// WebRTC transport. Returns an async close() that tears down the peer
-// connection, data channel, and mic. Events flow in via handlers.dispatch(msg).
 async function openWebRTCTransport(opts, handlers) {
   const mic = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -1219,11 +1007,9 @@ async function openWebRTCTransport(opts, handlers) {
   const pc = new RTCPeerConnection({ iceServers: [] });
   for (const t of mic.getAudioTracks()) pc.addTrack(t, mic);
 
-  // Client-initiated DataChannel carries JSON events, mirroring the WS path.
   const dc = pc.createDataChannel('events');
-  dc.binaryType = 'arraybuffer'; // decode binary event frames synchronously (see WS path)
+  dc.binaryType = 'arraybuffer';
   dc.onopen = () => {
-    // Speaches hardcodes conversation mode for RTC; override via session.update.
     const session = {
       input_audio_format: 'pcm16',
       turn_detection: { ...DEFAULT_TURN, ...(opts.turnDetection || {}), create_response: false },
@@ -1245,14 +1031,12 @@ async function openWebRTCTransport(opts, handlers) {
     }
   };
 
-  // SDP offer → POST to HTTP variant of url → apply answer.
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  // Wait for ICE gather (trickle not supported by speaches' offer/answer path).
   await new Promise((resolve) => {
     if (pc.iceGatheringState === 'complete') return resolve();
     pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && resolve();
-    setTimeout(resolve, 2000); // fallback if 'complete' never fires
+    setTimeout(resolve, 2000);
   });
 
   const httpUrl = deriveHttpRealtimeUrl(opts.url, opts.model);
@@ -1274,8 +1058,6 @@ async function openWebRTCTransport(opts, handlers) {
   };
 }
 
-// Derive the SDP POST URL from the WS url. wss://host/v1/realtime?intent=... ->
-// https://host/v1/realtime?model=<model>.
 function deriveHttpRealtimeUrl(wsUrl, model) {
   const u = new URL(wsUrl);
   u.protocol = u.protocol === 'wss:' ? 'https:' : 'http:';

@@ -32,8 +32,23 @@
         pkgs:
         {
           package = self.packages.${pkgs.stdenv.hostPlatform.system}.portal;
+
+          tests =
+            pkgs.runCommand "portal-tests"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.portal.pythonEnv
+                ];
+              }
+              ''
+                cp -r ${./.} src
+                chmod -R u+w src
+                cd src
+                python3 -m unittest discover -s tests -t tests
+                touch $out
+              '';
         }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           serve = import ./nixos-test.nix { inherit pkgs self; };
         }
       );

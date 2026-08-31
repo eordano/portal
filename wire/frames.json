@@ -1,0 +1,148 @@
+{
+  "outbound": {
+    "activity": { "lanes": ["admin"], "web": "ignored", "rock": "ignored" },
+    "audio_err": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "auto": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "bridge": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "chat_delta": {
+      "lanes": ["chat"], "web": "read", "rock": "chat",
+      "fields": { "text": "required" }
+    },
+    "chat_err": {
+      "lanes": ["chat"], "web": "read", "rock": "chat",
+      "fields": { "e": "required" }
+    },
+    "chat_final": {
+      "lanes": ["chat"], "web": "read", "rock": "chat",
+      "fields": { "text": "required", "tag": "optional", "spoken": "optional" }
+    },
+    "chat_retry": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "chat_warming": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": { "e": "required", "waiting": "optional" }
+    },
+    "chat_start": { "lanes": ["chat"], "web": "read", "rock": "chat" },
+    "chat_user": { "lanes": ["chat"], "web": "read", "rock": "chat" },
+    "chime": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "config_err": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "config_ok": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "dictated": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "evicted": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "feedback_ack": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": { "tag": "required", "label": "required" },
+      "label": ["good", "bad"]
+    },
+    "heard_nothing": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "history": {
+      "lanes": ["chat"], "web": "read", "rock": "chat",
+      "fields": { "items": "required", "reset": "optional" },
+      "items": {
+        "role": "required", "text": "required",
+        "tag": "optional", "fb": "optional"
+      }
+    },
+    "log": { "lanes": ["session"], "web": "read", "rock": "ignored" },
+    "models": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "ocr_attach_ok": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_correct_ok": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_delta": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_done": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_err": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_meta": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_phase": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_region": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "partial": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "reset_ok": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "result": {
+      "lanes": ["tools"], "web": "ignored", "rock": "ignored",
+      "fields": { "id": "required", "content": "required", "is_error": "required" }
+    },
+    "rooms": { "lanes": ["admin"], "web": "ignored", "rock": "ignored" },
+    "say": {
+      "lanes": ["chat"], "web": "read", "rock": "chat",
+      "fields": { "text": "required" }
+    },
+    "server_status": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "speak_cancelled": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "speak_idle": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "speaking": { "lanes": ["audio"], "web": "read", "rock": "ignored" },
+    "speech_started": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "speech_stopped": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "state": { "lanes": ["session"], "web": "read", "rock": "ignored" },
+    "stopped": { "lanes": ["session"], "web": "read", "rock": "ignored" },
+    "summary": { "lanes": ["session"], "web": "read", "rock": "ignored" },
+    "think_delta": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "tool": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": { "id": "required", "name": "required", "input": "required" }
+    },
+    "tool_call": {
+      "lanes": ["bridge"], "web": "read", "rock": "ignored",
+      "fields": { "id": "required", "name": "required", "input": "required" }
+    },
+    "tool_delta": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": { "id": "required", "name": "required", "args": "required" }
+    },
+    "tool_result": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": {
+        "id": "required", "name": "required", "ok": "required",
+        "bytes": "required", "preview": "required"
+      }
+    },
+    "tools": { "lanes": ["tools"], "web": "ignored", "rock": "ignored" },
+    "tuned": { "lanes": ["chat", "audio"], "web": "ignored", "rock": "both" }
+  },
+  "inbound": {
+    "auto": { "lanes": ["audio"] },
+    "begin": { "lanes": ["ocr"] },
+    "call": {
+      "lanes": ["tools"],
+      "fields": { "id": "required", "name": "required", "input": "required" }
+    },
+    "chat": {
+      "lanes": ["chat"],
+      "fields": {
+        "text": "optional", "images": "optional",
+        "capture": "optional", "answer": "optional"
+      }
+    },
+    "clear": { "lanes": ["session"] },
+    "config": { "lanes": ["chat"] },
+    "attach": { "lanes": ["ocr"], "fields": { "sha": "required" } },
+    "correct": {
+      "lanes": ["ocr"],
+      "fields": {
+        "corrected_text": "required",
+        "bbox": "optional",
+        "category": "optional",
+        "model_text": "optional"
+      }
+    },
+    "feedback": {
+      "lanes": ["chat"],
+      "fields": { "tag": "required", "label": "required" },
+      "label": ["good", "bad"]
+    },
+    "generate": { "lanes": ["chat"] },
+    "go": { "lanes": ["ocr"] },
+    "hello": { "lanes": ["bridge"] },
+    "models": { "lanes": ["chat"] },
+    "reset": { "lanes": ["chat"] },
+    "rewind": { "lanes": ["chat"] },
+    "server_status": { "lanes": ["chat"] },
+    "speak": { "lanes": ["audio"] },
+    "speak_stop": { "lanes": ["audio"] },
+    "start": { "lanes": ["session"] },
+    "stop": { "lanes": ["session"] },
+    "summarize": { "lanes": ["session"] },
+    "tool_result": {
+      "lanes": ["bridge"],
+      "fields": { "id": "required", "content": "optional", "is_error": "optional" }
+    },
+    "tools": { "lanes": ["tools"] },
+    "tune": { "lanes": ["audio"] }
+  }
+}

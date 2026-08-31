@@ -1,0 +1,455 @@
+"""In-process doubles for everything portal talks to.
+
+FakeHTTPS replaces http.client.HTTPSConnection, so the agent backends can be
+driven with recorded SSE or JSON bodies without a socket. FakeSpeaches is a
+real websocket server that speaks the OpenAI-Realtime events portal expects
+from speaches. PortalServer runs portal's own ws_handler on a loopback port,
+so the intent routing is exercised rather than bypassed.
+"""
+
+import asyncio
+import base64
+import http.client
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from unittest import mock
+
+import websockets
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import server
+
+
+FRAMES = json.loads(
+    (Path(__file__).resolve().parent.parent / 'wire' / 'frames.json')
+    .read_text())
+OUTBOUND_FRAMES = frozenset(FRAMES['outbound'])
+INBOUND_FRAMES = frozenset(FRAMES['inbound'])
+TURN_DONE = frozenset({'chat_final', 'chat_err'})
+assert TURN_DONE <= OUTBOUND_FRAMES, (
+    'TURN_DONE names a frame wire/frames.json does not declare')
+
+
+class FakeResponse:
+    def __init__(self, status, body):
+        self.status = status
+        self.reason = ''
+        self._buf = io.BytesIO(body)
+
+    def read(self):
+        return self._buf.read()
+
+    def readline(self):
+        return self._buf.readline()
+
+    # upstream() reads response headers; _post_json does not. Without this a
+    # scripted 200 surfaces as a 502 "conn:" error and gets retried.
+    def getheaders(self):
+        return []
+
+
+class FakeConnection:
+    def __init__(self, fake, host):
+        self.fake = fake
+        self.host = host
+        self.closes = 0
+
+    def request(self, method, path, body=None, headers=None):
+        raw = body.encode() if isinstance(body, str) else body
+        # Not every upstream call is JSON: /v1/ocr and /v1/audio/transcriptions
+        # post multipart, so the decoded form is recorded when there is one and
+        # the bytes are always kept.
+        try:
+            payload = json.loads(raw.decode()) if raw else None
+        except (UnicodeDecodeError, ValueError):
+            payload = None
+        self.fake.requests.append({
+            'method': method, 'host': self.host, 'path': path,
+            'payload': payload, 'body': raw,
+            'headers': dict(headers or {}),
+        })
+
+    def getresponse(self):
+        if not self.fake.queue:
+            raise AssertionError('fake https: no scripted response left')
+        status, body = self.fake.queue.pop(0)
+        return FakeResponse(status, body)
+
+    def close(self):
+        self.closes += 1
+        self.fake.closes += 1
+
+
+def sse_body(frames, done=True):
+    """Frames are dicts (wrapped as `data: <json>`) or raw lines passed through."""
+    out = []
+    for f in frames:
+        if isinstance(f, str):
+            out.append(f)
+        else:
+            out.append('data: ' + json.dumps(f))
+            out.append('')
+    if done:
+        out.append('data: [DONE]')
+        out.append('')
+    return ('\n'.join(out) + '\n').encode()
+
+
+class FakeHTTPS:
+    # urllib's handlers (3.13+) read class attributes straight off the
+    # connection class -- debuglevel, _http_vsn and friends -- so unknown
+    # lookups fall through to the real class captured before the patch.
+    _real = http.client.HTTPSConnection
+
+    def __getattr__(self, name):
+        return getattr(type(self)._real, name)
+
+    def __init__(self):
+        self.queue = []
+        self.requests = []
+        self.conns = []
+        self.closes = 0
+
+    def push_json(self, obj, status=200):
+        self.queue.append((status, json.dumps(obj).encode()))
+        return self
+
+    def push_raw(self, body, status=200):
+        self.queue.append((status, body if isinstance(body, bytes) else body.encode()))
+        return self
+
+    def push_sse(self, frames, status=200, done=True):
+        return self.push_raw(sse_body(frames, done=done), status)
+
+    def __call__(self, host, context=None, timeout=None, **kw):
+        conn = FakeConnection(self, host)
+        self.conns.append(conn)
+        return conn
+
+    def patch(self):
+        return mock.patch('http.client.HTTPSConnection', self)
+
+
+REPLY = ["The build finished ", "in forty seconds. ", "Nothing else to report."]
+WHOLE = ''.join(REPLY)
+
+BRIDGE_TOOLS = [
+    {"name": "read_file", "description": "read a file",
+     "input_schema": {"type": "object", "properties": {
+         "path": {"type": "string"}}}},
+    {"name": "grep", "description": "search",
+     "input_schema": {"type": "object", "properties": {
+         "pattern": {"type": "string"},
+         "path": {"type": "string"}}}},
+]
+
+WRITE_BRIDGE_TOOLS = [
+    {"name": "write_file", "description": "write a file",
+     "input_schema": {"type": "object", "properties": {
+         "path": {"type": "string"},
+         "content": {"type": "string"}}}},
+    {"name": "edit_file", "description": "edit a file",
+     "input_schema": {"type": "object", "properties": {
+         "path": {"type": "string"},
+         "old": {"type": "string"},
+         "new": {"type": "string"}}}},
+]
+
+EXEC_BRIDGE_TOOLS = [
+    {"name": "sh_run", "description": "run a shell command",
+     "input_schema": {"type": "object", "properties": {
+         "cmd": {"type": "string"},
+         "timeout_s": {"type": "number"}}}},
+    {"name": "tmux_list", "description": "list tmux panes",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "tmux_read", "description": "read a pane tail",
+     "input_schema": {"type": "object", "properties": {
+         "pane": {"type": "string"},
+         "lines": {"type": "number"}}}},
+    {"name": "tmux_run", "description": "run in a pane and wait",
+     "input_schema": {"type": "object", "properties": {
+         "pane": {"type": "string"},
+         "cmd": {"type": "string"},
+         "timeout_s": {"type": "number"}}}},
+    {"name": "tmux_send", "description": "send raw keys to a pane",
+     "input_schema": {"type": "object", "properties": {
+         "pane": {"type": "string"},
+         "keys": {"type": "string"}}}},
+    {"name": "claude_list", "description": "list Claude Code panes",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "claude_ask", "description": "ask another Claude Code session",
+     "input_schema": {"type": "object", "properties": {
+         "pane": {"type": "string"},
+         "prompt": {"type": "string"},
+         "timeout_s": {"type": "number"}}}},
+    {"name": "agent_run", "description": "run a configured agent",
+     "input_schema": {"type": "object", "properties": {
+         "agent": {"type": "string"},
+         "prompt": {"type": "string"},
+         "timeout_s": {"type": "number"}}}},
+]
+
+
+def openai_chunk(delta=None, finish_reason=None, **extra):
+    chunk = {'id': 'chatcmpl-fake', 'object': 'chat.completion.chunk',
+             'choices': [{'index': 0, 'delta': delta or {},
+                          'finish_reason': finish_reason}]}
+    chunk.update(extra)
+    return chunk
+
+
+class FakeSpeaches:
+    """Records every inbound event; optionally answers response.create with the
+    verified nine-event bracket collapsed to its guaranteed created/done pair."""
+
+    def __init__(self, auto_done=True, audio=b'', status='completed'):
+        self.inbox = asyncio.Queue()
+        self.events = []
+        self.paths = []
+        self.ws = None
+        self.connected = asyncio.Event()
+        self.disconnected = asyncio.Event()
+        self.opens = 0
+        self.closes = 0
+        self.auto_done = auto_done
+        self.audio = audio
+        self.status = status
+        self.seq = 0
+
+    async def __aenter__(self):
+        self._ctx = serve(self._handler, '127.0.0.1', 0)
+        self._server = await self._ctx.__aenter__()
+        self.port = self._server.sockets[0].getsockname()[1]
+        self.url = 'ws://127.0.0.1:%d' % self.port
+        return self
+
+    async def __aexit__(self, *exc):
+        await self._ctx.__aexit__(*exc)
+
+    async def _handler(self, ws):
+        self.ws = ws
+        self.opens += 1
+        self.paths.append(ws.request.path)
+        self.connected.set()
+        try:
+            async for message in ws:
+                if isinstance(message, bytes):
+                    continue
+                ev = json.loads(message)
+                self.events.append(ev)
+                await self.inbox.put(ev)
+                if ev.get('type') == 'response.create' and self.auto_done:
+                    await self.bracket()
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            self.closes += 1
+            self.disconnected.set()
+
+    async def send(self, obj):
+        await self.ws.send(json.dumps(obj))
+
+    async def bracket(self, status=None, audio=None, transcript='spoken'):
+        """The full ten-event bracket speaches actually emits, in order.
+
+        Portal reads four of these today. The other six are sent anyway so a
+        change that starts keying on output item ids or content-part indices
+        is tested against what the server sends, not against what portal
+        happened to need when these fakes were written."""
+        self.seq += 1
+        rid = 'resp_%d' % self.seq
+        iid = 'item_out_%d' % self.seq
+        pcm = self.audio if audio is None else audio
+        await self.send({'type': 'response.created',
+                         'response': {'id': rid, 'object': 'realtime.response',
+                                      'status': 'in_progress'}})
+        await self.send({'type': 'response.output_item.added',
+                         'response_id': rid, 'output_index': 0,
+                         'item': {'id': iid, 'type': 'message', 'role': 'assistant',
+                                  'status': 'in_progress', 'content': []}})
+        await self.send({'type': 'response.content_part.added',
+                         'response_id': rid, 'item_id': iid,
+                         'output_index': 0, 'content_index': 0,
+                         'part': {'type': 'audio', 'transcript': ''}})
+        await self.send({'type': 'response.output_audio_transcript.delta',
+                         'response_id': rid, 'item_id': iid, 'delta': transcript})
+        if pcm:
+            await self.send({'type': 'response.output_audio.delta',
+                             'response_id': rid, 'item_id': iid,
+                             'delta': base64.b64encode(pcm).decode('ascii')})
+        await self.send({'type': 'response.output_audio_transcript.done',
+                         'response_id': rid, 'item_id': iid,
+                         'transcript': transcript})
+        await self.send({'type': 'response.output_audio.done',
+                         'response_id': rid, 'item_id': iid})
+        await self.send({'type': 'response.content_part.done',
+                         'response_id': rid, 'item_id': iid,
+                         'output_index': 0, 'content_index': 0,
+                         'part': {'type': 'audio', 'transcript': transcript}})
+        await self.send({'type': 'response.output_item.done',
+                         'response_id': rid, 'output_index': 0,
+                         'item': {'id': iid, 'type': 'message', 'role': 'assistant',
+                                  'status': 'completed',
+                                  'content': [{'type': 'audio', 'transcript': transcript}]}})
+        await self.send({'type': 'response.done',
+                         'response': {'id': rid,
+                                      'status': status or self.status,
+                                      'output': [{'id': iid}]}})
+
+    async def take(self, timeout=3.0):
+        return await asyncio.wait_for(self.inbox.get(), timeout)
+
+    async def take_type(self, typ, timeout=3.0):
+        while True:
+            ev = await self.take(timeout)
+            if ev.get('type') == typ:
+                return ev
+
+    async def quiet(self, delay=0.35):
+        """Assert nothing else arrives for `delay`; returns the event that broke it."""
+        try:
+            return await asyncio.wait_for(self.inbox.get(), delay)
+        except asyncio.TimeoutError:
+            return None
+
+
+class PortalServer:
+    async def __aenter__(self):
+        self._ctx = serve(server.ws_handler, '127.0.0.1', 0,
+                          process_request=server.http_handler, ping_interval=None,
+                          max_size=8 * 1024 * 1024)
+        self._server = await self._ctx.__aenter__()
+        self.port = self._server.sockets[0].getsockname()[1]
+        self.url = 'ws://127.0.0.1:%d' % self.port
+        return self
+
+    async def __aexit__(self, *exc):
+        await self._ctx.__aexit__(*exc)
+
+    def connect(self, intent, room, **kw):
+        return connect('%s/?intent=%s&room=%s' % (self.url, intent, room),
+                       ping_interval=None, **kw)
+
+
+async def recv_json(ws, timeout=3.0):
+    while True:
+        msg = await asyncio.wait_for(ws.recv(), timeout)
+        if isinstance(msg, bytes):
+            continue
+        return json.loads(msg)
+
+
+async def recv_binary(ws, timeout=3.0):
+    while True:
+        msg = await asyncio.wait_for(ws.recv(), timeout)
+        if isinstance(msg, bytes):
+            return msg
+
+
+async def collect_until(ws, kind, timeout=5.0):
+    """Every JSON frame up to and including the first with t == kind."""
+    out = []
+    while True:
+        msg = await recv_json(ws, timeout)
+        out.append(msg)
+        if msg.get('t') == kind:
+            return out
+
+
+async def drain_for(ws, seconds=1.0):
+    """Every JSON frame that arrives inside the window, arrival order intact."""
+    out = []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while True:
+        left = deadline - loop.time()
+        if left <= 0:
+            return out
+        try:
+            msg = await asyncio.wait_for(ws.recv(), left)
+        except asyncio.TimeoutError:
+            return out
+        if not isinstance(msg, bytes):
+            out.append(json.loads(msg))
+
+
+async def collect_until_any(ws, kinds, timeout=5.0):
+    out = []
+    while True:
+        msg = await recv_json(ws, timeout)
+        out.append(msg)
+        if msg.get('t') in kinds:
+            return out
+
+
+def tool_results(frames, name):
+    """The tool_result frames one named tool produced, in arrival order."""
+    return [f for f in frames if f.get('t') == 'tool_result'
+            and f.get('name') == name]
+
+
+def disk_bytes(dirpath):
+    """Every byte under a store's directory, db sidecars included, so a
+    plaintext leak in the WAL is caught too."""
+    blobs = b''
+    for name in sorted(os.listdir(dirpath)):
+        with open(os.path.join(dirpath, name), 'rb') as f:
+            blobs += f.read()
+    return blobs
+
+
+async def eventually(check, timeout=3.0):
+    """Bounded poll for a fire-and-forget side effect: the first truthy
+    value check() returns, else whatever it returns once the timeout is
+    spent -- the caller's assertion then names the failure."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        got = check()
+        if got or asyncio.get_running_loop().time() > deadline:
+            return got
+        await asyncio.sleep(0.02)
+
+
+async def attach_bridge(portal, room, chat_ws, tools=None, write=False,
+                        caps=None):
+    """Bridge socket past its hello, confirmed on the chat socket."""
+    bridge = await portal.connect('bridge', room)
+    hello = {"t": "hello", "root": "/srv/project", "write": write,
+             "tools": tools if tools is not None else BRIDGE_TOOLS}
+    if caps is not None:
+        hello["caps"] = caps
+    await bridge.send(json.dumps(hello))
+    while True:
+        msg = await recv_json(chat_ws)
+        if msg.get('t') == 'bridge' and msg.get('connected'):
+            assert msg['root'] == '/srv/project', msg
+            assert msg['write'] is write, msg
+            return bridge
+
+
+async def serve_tool_calls(bridge, count, reply='file contents'):
+    seen = []
+    for _ in range(count):
+        call = await recv_json(bridge, timeout=5.0)
+        seen.append(call)
+        await bridge.send(json.dumps({"t": "tool_result", "id": call["id"],
+                                      "content": reply}))
+    return seen
+
+
+async def open_chat(portal, room):
+    """Chat socket past its two greeting frames, so the Room exists."""
+    ws = await portal.connect('realtime', room)
+    await recv_json(ws)
+    await recv_json(ws)
+    return ws
+
+
+def reset_rooms():
+    server.ROOMS.clear()
