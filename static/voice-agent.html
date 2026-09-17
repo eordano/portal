@@ -19,6 +19,19 @@
     --purple: #bc8cff;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  /* Scrollbars in the app's own palette: standard properties for Firefox,
+     Chromium 121+ and Safari 18.2+, -webkit rules for older Safari.
+     scrollbar-color inherits; scrollbar-width does not, hence the star. */
+  * { scrollbar-width: thin; }
+  :root { scrollbar-color: var(--border) transparent; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--border); border-radius: 999px;
+    border: 2px solid transparent; background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--dim); background-clip: padding-box; }
+  ::-webkit-scrollbar-corner { background: transparent; }
   body {
     font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
     background: var(--bg);
@@ -225,8 +238,6 @@
   }
   .corner-btns.right { right: 10px; }
   .corner-btns.left  { left: 10px; }
-  .icon-btn.lamp { color: var(--yellow); }
-  .icon-btn.lamp:hover { color: var(--yellow); border-color: var(--yellow); }
   .icon-btn {
     width: 32px; height: 32px;
     display: flex; align-items: center; justify-content: center;
@@ -714,6 +725,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
+const $ = id => document.getElementById(id);
 const ICON_MIC_IDLE = '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>';
 const ICON_MIC_STOP = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
 const ICON_MIC_PROC = '<svg class="hourglass" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h12"/><path d="M6 22h12"/><path d="M6 2v5a6 6 0 0 0 12 0V2"/><path d="M6 22v-5a6 6 0 0 1 12 0v5"/></svg>';
@@ -738,7 +750,7 @@ let screenshotInterval = null;
 const LLM_PROMPT_KEY = 'portal_llm_prompt_v1';
 const DEFAULT_LLM_PROMPT = "You are a transcription cleanup assistant. Fix grammar, punctuation, formatting. Keep meaning the same. Remove filler words. Output only cleaned text.";
 function loadLlmPrompt() {
-  const el = document.getElementById('cfg-llm-prompt');
+  const el = $('cfg-llm-prompt');
   if (!el) return;
   el.value = localStorage.getItem(LLM_PROMPT_KEY) || DEFAULT_LLM_PROMPT;
   el.addEventListener('input', () => {
@@ -746,7 +758,7 @@ function loadLlmPrompt() {
   });
 }
 function resetLlmPrompt() {
-  const el = document.getElementById('cfg-llm-prompt');
+  const el = $('cfg-llm-prompt');
   el.value = DEFAULT_LLM_PROMPT;
   localStorage.setItem(LLM_PROMPT_KEY, DEFAULT_LLM_PROMPT);
 }
@@ -842,7 +854,7 @@ function confirmInline(anchor, onYes, opts) {
   }, 0);
 }
 function showToast(msg, duration) {
-  const t = document.getElementById('toast');
+  const t = $('toast');
   t.textContent = msg;
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), duration || 2000);
@@ -851,19 +863,19 @@ function debugLog(src, evt, detail, ms) {
   const div = document.createElement('div');
   div.className = 'debug-entry';
   div.innerHTML = `<span class="debug-ts">${ts()}</span><span class="debug-meta"><span class="debug-src ${src}">${src}</span><span class="debug-msevt"><span class="debug-ms">${ms != null ? ms + 'ms' : ''}</span><span class="debug-evt">${evt}</span></span></span><span class="debug-detail">${escHtml(String(detail))}</span>`;
-  document.getElementById('debug-tab-log').prepend(div);
+  $('debug-tab-log').prepend(div);
 }
 function openMainDrawer(tab) {
-  document.getElementById('settings-drawer').classList.add('open');
-  document.getElementById('settings-overlay').classList.add('open');
+  $('settings-drawer').classList.add('open');
+  $('settings-overlay').classList.add('open');
   showMainTab(tab || 'settings');
 }
 function closeMainDrawer() {
-  document.getElementById('settings-drawer').classList.remove('open');
-  document.getElementById('settings-overlay').classList.remove('open');
+  $('settings-drawer').classList.remove('open');
+  $('settings-overlay').classList.remove('open');
 }
 function toggleSettings() {
-  const open = document.getElementById('settings-drawer').classList.contains('open');
+  const open = $('settings-drawer').classList.contains('open');
   if (open) closeMainDrawer();
   else openMainDrawer('settings');
 }
@@ -874,11 +886,11 @@ function showMainTab(tab) {
     el.classList.toggle('active', el.dataset.tab === tab));
 }
 function toggleScreenMaximize() {
-  document.getElementById('screen-pip').classList.toggle('maximized');
+  $('screen-pip').classList.toggle('maximized');
 }
 function toggleHistory() {
-  const open = document.getElementById('history-drawer').classList.toggle('open');
-  document.getElementById('history-overlay').classList.toggle('open');
+  const open = $('history-drawer').classList.toggle('open');
+  $('history-overlay').classList.toggle('open');
   if (open) renderHistory();
 }
 function loadHistory() {
@@ -912,9 +924,9 @@ function saveSessionToHistory() {
 }
 function renderHistory() {
   const h = loadHistory();
-  const list = document.getElementById('history-list');
-  const count = document.getElementById('history-count');
-  const bar = document.getElementById('history-actions-bar');
+  const list = $('history-list');
+  const count = $('history-count');
+  const bar = $('history-actions-bar');
   bar.style.display = h.length ? '' : 'none';
   count.textContent = h.length ? `${h.length} entr${h.length === 1 ? 'y' : 'ies'}` : '';
   list.innerHTML = '';
@@ -1012,11 +1024,11 @@ function summarizeEntry(id) {
 let micPeak = 0;
 function updateLevel() {
   if (!isRecording) return;
-  document.getElementById('elapsed-time').textContent = elapsed().toFixed(1) + 's';
+  $('elapsed-time').textContent = elapsed().toFixed(1) + 's';
   levelAnimFrame = requestAnimationFrame(updateLevel);
 }
 function renderTranscript() {
-  const el = document.getElementById('transcript');
+  const el = $('transcript');
   const parts = [];
   if (lockedText) {
     const paras = lockedText.split(/\n\n+/).map(p =>
@@ -1028,13 +1040,13 @@ function renderTranscript() {
   const fTrim = fastTail.trim();
   if (fTrim) parts.push(`<span class="w-fast">${escHtml(fTrim)}</span>`);
   el.innerHTML = parts.join(' ');
-  const area = document.getElementById('transcript-area');
+  const area = $('transcript-area');
   area.scrollTop = area.scrollHeight;
   updateButtons();
 }
 function updateButtons() {
   const hasText = !!(lockedText + pendingText + fastTail).trim();
-  const micBtn = document.getElementById('btn-mic');
+  const micBtn = $('btn-mic');
   micBtn.classList.toggle('primary', !hasText && !isRecording && serverUp);
   micBtn.disabled = !serverUp && !isRecording;
   const clearBtn = document.querySelector('.action-btn.clear');
@@ -1046,22 +1058,22 @@ function updateButtons() {
 function updateCopyButtons() {
   document.querySelectorAll('.final-copy').forEach(btn => {
     const col = btn.closest('.final-col').dataset.col;
-    const ta = document.getElementById(col === 'raw' ? 'final-raw' : 'final-llm');
+    const ta = $(col === 'raw' ? 'final-raw' : 'final-llm');
     btn.disabled = !ta.value.trim();
   });
 }
 function showFinalCompare() {
-  const fc = document.getElementById('final-compare');
-  const tr = document.getElementById('transcript');
-  document.getElementById('final-raw').value = (rawText || lockedText || '').trim();
-  document.getElementById('final-llm').value = (lockedText || rawText || '').trim();
+  const fc = $('final-compare');
+  const tr = $('transcript');
+  $('final-raw').value = (rawText || lockedText || '').trim();
+  $('final-llm').value = (lockedText || rawText || '').trim();
   tr.style.display = 'none';
   fc.classList.add('visible');
   setFinalTab('llm');
 }
 function syncFinalEdits() {
-  lockedText = document.getElementById('final-llm').value;
-  rawText    = document.getElementById('final-raw').value;
+  lockedText = $('final-llm').value;
+  rawText    = $('final-raw').value;
 }
 function persistFinalEdits() {
   syncFinalEdits();
@@ -1083,14 +1095,14 @@ function setFinalTab(col) {
     c.classList.toggle('active', c.dataset.col === col));
 }
 function hideFinalCompare() {
-  const fc = document.getElementById('final-compare');
-  const tr = document.getElementById('transcript');
+  const fc = $('final-compare');
+  const tr = $('transcript');
   fc.classList.remove('visible');
   tr.style.display = '';
 }
 
 async function toggleRecording() {
-  const btn = document.getElementById('btn-mic');
+  const btn = $('btn-mic');
   if (!isRecording) {
     isRecording = true;
     recordingStartTime = Date.now();
@@ -1129,10 +1141,10 @@ async function toggleRecording() {
       ws.send(JSON.stringify({
         t: 'start',
         cfg: {
-          fast_model: document.getElementById('cfg-fast-model').value,
-          quality_model: document.getElementById('cfg-quality-model').value,
+          fast_model: $('cfg-fast-model').value,
+          quality_model: $('cfg-quality-model').value,
           llm_model: 'llm-default',
-          llm_prompt: document.getElementById('cfg-llm-prompt').value
+          llm_prompt: $('cfg-llm-prompt').value
         },
         locked: lockedText
       }));
@@ -1162,7 +1174,7 @@ async function toggleRecording() {
       if (isRecording) showToast('Server disconnected', 3000);
       if (isProcessing) {
         isProcessing = false;
-        document.getElementById('btn-mic').innerHTML = ICON_MIC_IDLE;
+        $('btn-mic').innerHTML = ICON_MIC_IDLE;
         saveSessionToHistory();
         showFinalCompare();
         updateButtons();
@@ -1190,7 +1202,7 @@ async function toggleRecording() {
     btn.innerHTML = ICON_MIC_PROC;
     isProcessing = true;
     updateButtons();
-    document.getElementById('elapsed-time').textContent = elapsed().toFixed(1) + 's';
+    $('elapsed-time').textContent = elapsed().toFixed(1) + 's';
     micPeak = 0;
     if (levelAnimFrame) { cancelAnimationFrame(levelAnimFrame); levelAnimFrame = null; }
     const TAIL_FLUSH_MS = 500;
@@ -1232,11 +1244,11 @@ async function toggleScreenShare() {
   if (!screenStream) {
     try {
       screenStream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: 'always' }, audio: false });
-      document.getElementById('screen-video').srcObject = screenStream;
-      document.getElementById('screen-pip').classList.add('visible');
-      document.getElementById('btn-screen').classList.add('active');
+      $('screen-video').srcObject = screenStream;
+      $('screen-pip').classList.add('visible');
+      $('btn-screen').classList.add('active');
       debugLog('system', 'screen', 'Started');
-      const intSec = parseInt(document.getElementById('cfg-screenshot-interval').value) || 10;
+      const intSec = parseInt($('cfg-screenshot-interval').value) || 10;
       screenshotInterval = setInterval(() => captureScreenshot(), intSec * 1000);
       setTimeout(() => captureScreenshot(), 500);
       screenStream.getVideoTracks()[0].onended = () => stopScreenShare();
@@ -1250,13 +1262,13 @@ async function toggleScreenShare() {
 function stopScreenShare() {
   if (screenStream) { screenStream.getTracks().forEach(t => t.stop()); screenStream = null; }
   if (screenshotInterval) { clearInterval(screenshotInterval); screenshotInterval = null; }
-  document.getElementById('screen-video').srcObject = null;
-  document.getElementById('screen-pip').classList.remove('visible');
-  document.getElementById('screen-pip').classList.remove('maximized');
-  document.getElementById('btn-screen').classList.remove('active');
+  $('screen-video').srcObject = null;
+  $('screen-pip').classList.remove('visible');
+  $('screen-pip').classList.remove('maximized');
+  $('btn-screen').classList.remove('active');
 }
 function captureScreenshot() {
-  const video = document.getElementById('screen-video');
+  const video = $('screen-video');
   if (!video.videoWidth) return;
   const canvas = document.createElement('canvas');
   const scale = Math.min(1, 1280 / video.videoWidth);
@@ -1266,13 +1278,13 @@ function captureScreenshot() {
   const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
   const sizeKB = Math.round(dataUrl.length * 0.75 / 1024);
   screenshots.push({ dataUrl, sizeKB });
-  const strip = document.getElementById('screenshot-strip');
+  const strip = $('screenshot-strip');
   const thumb = document.createElement('img');
   thumb.src = dataUrl;
   thumb.title = `${sizeKB}KB`;
   strip.appendChild(thumb);
   strip.scrollLeft = strip.scrollWidth;
-  document.getElementById('screen-pip-label').textContent = `${screenshots.length} captures`;
+  $('screen-pip-label').textContent = `${screenshots.length} captures`;
   debugLog('system', 'snap', `${canvas.width}x${canvas.height} ${sizeKB}KB`);
 }
 function copyText() {
@@ -1290,10 +1302,10 @@ function clearAll() {
   sessionSavedToHistory = false;
   currentEntryId = null;
   hideFinalCompare();
-  document.getElementById('transcript').innerHTML = '';
-  document.getElementById('debug-tab-log').innerHTML = '';
-  document.getElementById('screenshot-strip').innerHTML = '';
-  if (!isRecording) document.getElementById('elapsed-time').textContent = '';
+  $('transcript').innerHTML = '';
+  $('debug-tab-log').innerHTML = '';
+  $('screenshot-strip').innerHTML = '';
+  if (!isRecording) $('elapsed-time').textContent = '';
   if (isRecording && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ t: 'clear' }));
     recordingStartTime = Date.now();
@@ -1303,7 +1315,7 @@ function clearAll() {
   debugLog('system', 'clear', 'Cleared');
 }
 function copyFromCol(col, btn) {
-  const text = document.getElementById(col === 'raw' ? 'final-raw' : 'final-llm').value.trim();
+  const text = $(col === 'raw' ? 'final-raw' : 'final-llm').value.trim();
   if (!text) { showToast('Nothing to copy'); return; }
   navigator.clipboard.writeText(text).then(() => {
     const orig = btn.textContent;
@@ -1316,10 +1328,10 @@ function copyFromCol(col, btn) {
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.contentEditable === 'true') return;
   if (e.code === 'Space') { e.preventDefault(); toggleRecording(); }
-  if (e.code === 'Escape') document.getElementById('screen-pip').classList.remove('maximized');
+  if (e.code === 'Escape') $('screen-pip').classList.remove('maximized');
 });
 (function() {
-  const vc = document.getElementById('viz-canvas');
+  const vc = $('viz-canvas');
   const gl = vc.getContext('webgl') || vc.getContext('experimental-webgl');
   if (!gl) return;
   function resize() { vc.width = innerWidth; vc.height = innerHeight; gl.viewport(0, 0, vc.width, vc.height); }
@@ -1383,9 +1395,9 @@ void main(){
   }
   requestAnimationFrame(frame);
 })();
-document.getElementById('btn-mic').innerHTML = ICON_MIC_IDLE;
+$('btn-mic').innerHTML = ICON_MIC_IDLE;
 ['final-raw', 'final-llm'].forEach(id => {
-  const el = document.getElementById(id);
+  const el = $(id);
   el.addEventListener('input', () => { syncFinalEdits(); updateCopyButtons(); });
   el.addEventListener('blur', persistFinalEdits);
 });
@@ -1411,7 +1423,7 @@ async function probeServer() {
 
 const HAS_DISPLAY_MEDIA = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 if (!HAS_DISPLAY_MEDIA) {
-  document.getElementById('btn-screen')?.remove();
+  $('btn-screen')?.remove();
   document.querySelector('.main-tab[data-tab="screen"]')?.remove();
   document.querySelector('.main-tab-content[data-tab="screen"]')?.remove();
 }

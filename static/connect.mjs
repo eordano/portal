@@ -1,57 +1,122 @@
 #!/usr/bin/env node
-// Engine boundary, implemented in bridge-engine.mjs and consumed by tui.mjs
-// (keep the three files in sync):
-//   engine.caps           -> string[] like ['fs','write','tmux','shell','claude','agent']
-//   engine.on(fn)         -> subscribe; events are {t:'activity',rec},
-//                            {t:'ask',ask}, {t:'settled',id}, {t:'policy'},
-//                            {t:'status',line}
-//   engine.status(line)   -> emit a status line through the event stream
-//   engine.pending()      -> open asks oldest first: {id,tool,target,label,deadline}
-//   engine.decide(id, v)  -> v: 'allow'|'always-allow'|'allow-pattern'|'deny'|'always-deny'
-//   engine.policy()       -> {tools:{name:mode}, allow_patterns:[], deny_patterns:[]}
-//   engine.modeFor(t, k)  -> effective mode 'ask'|'allow'|'deny' for tool t,
-//                            pattern key k; omit k for the tool's base mode
-//                            with patterns ignored
-//   engine.setMode(t, m)  -> m: 'ask'|'allow'|'deny', persisted
-//   engine.dropPattern(list, i) -> remove entry i of 'allow_patterns'|'deny_patterns'
-//   engine.toolNames()    -> names of the tools this bridge advertises
-//   engine.activity()     -> newest-first in-memory feed of audit records
-//   engine.audit(limit)   -> newest-first records from the audit JSONL
-//   engine.gate(t, key, label) -> Promise<{allow, why}>; blocks up to 60s on
-//                            'ask' (interactive) or denies it at once
-//                            (interactive: false); label is what the TUI
-//                            shows the human
-//   engine.record(rec)    -> append rec to the audit JSONL and the feed
+// Engine boundary: see the header of bridge-engine.mjs (keep the three files in sync).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+
+import { parseArgs } from 'node:util';
+
+const HELP = `Portal console bridge — connect files, terminal panes, and agents to a room.
+
+Usage:
+  portal [options]
+  node connect.mjs [options]
+
+Connection:
+  --server URL       Portal WebSocket URL (default: ws://127.0.0.1:8080).
+                     PORTAL_SERVER or the installed package may set a default.
+  --room NAME        Room to join (default: PORTAL_ROOM or "default").
+  --root DIR         Folder to serve (default: current directory).
+
+Capabilities (opt in; file reads inside --root are enabled by default):
+  --write            Allow file writes inside --root.
+  --tmux             List, read, and drive tmux panes on this machine.
+  --claude           Discover and message idle Claude Code sessions in tmux.
+  --codex            Discover and message idle Codex sessions in tmux.
+  --shell            Enable shell commands on this machine.
+  --agents FILE      Named agent commands in a JSON file; see example below.
+  --mcp SPEC         Connect an MCP server; repeat for multiple servers.
+                     SPEC: command, HTTPS URL, or name=command.
+
+Permissions and operation:
+  --daemon           Use saved policy without interactive approval prompts.
+                     Automatic when stdout is not a terminal; unapproved
+                     gated calls are denied.
+  --policy FILE      Policy file (default: ~/.config/portal-bridge/policy.json).
+  --audit FILE       Audit log (default: ~/.config/portal-bridge/audit.jsonl).
+  --pane PATH        Use this pane wrapper for --tmux (or PORTAL_PANE).
+                     Otherwise the bridge looks for pane on PATH.
+  --no-pane          Use tmux directly instead of the pane wrapper.
+  -h, --help         Print this help and exit without connecting.
+
+Examples:
+  portal --server wss://portal.decent.dev --room YOUR_PRIVATE_ROOM --root .
+  portal --server wss://portal.decent.dev --room YOUR_PRIVATE_ROOM --tmux --codex --claude
+  portal --agents ./agents.json --mcp 'docs=npx -y some-mcp-server'
+
+Agent file example:
+  {"reviewer":{"argv":["claude","-p","{prompt}"]}}
+
+Requires Node.js 22 or later. Run on the machine that owns the files and panes.
+Keep this process running while using Portal; Ctrl+C disconnects it.
+Shell, tmux, session, named-agent, and MCP calls use the console permission
+policy. Use an unguessable room name: the room grants access to the bridge.
+Only one bridge can serve a room; a new bridge replaces the previous one.
+`;
+
+// Help must work offline, before inspecting the root, loading configuration,
+// finding executables, or enforcing the runtime's WebSocket requirement.
+if (process.argv.slice(2).some(a => a === '--help' || a === '-h')) {
+  console.log(HELP);
+  process.exit(0);
+}
+let options;
+try {
+  ({ values: options } = parseArgs({
+    options: {
+      server: { type: 'string' }, room: { type: 'string' },
+      root: { type: 'string' }, agents: { type: 'string' },
+      policy: { type: 'string' }, audit: { type: 'string' },
+      pane: { type: 'string' }, mcp: { type: 'string', multiple: true },
+      write: { type: 'boolean' }, tmux: { type: 'boolean' },
+      shell: { type: 'boolean' }, claude: { type: 'boolean' },
+      codex: { type: 'boolean' }, daemon: { type: 'boolean' },
+      'no-pane': { type: 'boolean' }, 'allow-write': { type: 'boolean' },
+    },
+    allowPositionals: false,
+  }));
+  for (const [name, value] of Object.entries(options)) {
+    if (value === '' || (Array.isArray(value) && value.includes(''))) {
+      throw new Error(`--${name} requires a non-empty value`);
+    }
+  }
+} catch (e) {
+  console.error(`portal bridge: ${e.message}\nRun portal --help for usage.`);
+  process.exit(2);
+}
 
 if (typeof WebSocket === 'undefined') {
   console.error('portal bridge needs the global WebSocket client (node >= 22)');
   process.exit(1);
 }
 
-function arg(name, fallback) {
-  const i = process.argv.indexOf(`--${name}`);
-  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
-}
+function arg(name, fallback) { return options[name] ?? fallback; }
+function args(name) { return options[name] || []; }
 const SERVER = arg('server', process.env.PORTAL_SERVER || 'ws://127.0.0.1:8080');
 const ROOM = arg('room', process.env.PORTAL_ROOM || 'default');
 const ROOT = fs.realpathSync(path.resolve(arg('root', '.')));
-if (process.argv.includes('--allow-write')) {
+if (Boolean(options['allow-write'])) {
   console.error('portal bridge: --allow-write is no longer supported; write access is --write');
   process.exit(2);
 }
-const WRITE = process.argv.includes('--write');
-const TMUX = process.argv.includes('--tmux');
-const SHELL = process.argv.includes('--shell');
-const CLAUDE = process.argv.includes('--claude');
+const WRITE = Boolean(options['write']);
+const TMUX = Boolean(options['tmux']);
+// --tmux drives panes through the operator's `pane` wrapper when one is on
+// PATH (or named by --pane / PORTAL_PANE); --no-pane keeps the built-in tmux
+// calls, which is also what happens when no wrapper is found.
+const PANE = TMUX && !Boolean(options['no-pane'])
+  ? (arg('pane', process.env.PORTAL_PANE || '') || findPane()) : '';
+const SHELL = Boolean(options['shell']);
+const CLAUDE = Boolean(options['claude']);
+const CODEX = Boolean(options['codex']);
 // --daemon (auto-engaged when stdout is not a TTY) puts the engine in
 // non-interactive mode: gate() resolves every call from policy alone -- see
 // the daemon note at the top of bridge-engine.mjs for the intent.
-const DAEMON = process.argv.includes('--daemon') || !process.stdout.isTTY;
+const DAEMON = Boolean(options['daemon']) || !process.stdout.isTTY;
 const AGENTS_PATH = arg('agents', '');
+// --mcp <spec> (repeatable) forwards an MCP server's tools; see bridge-mcp.mjs.
+const MCP_SPECS = args('mcp');
 const CONF_DIR = path.join(os.homedir(), '.config', 'portal-bridge');
 const POLICY_FILE = path.resolve(arg('policy', path.join(CONF_DIR, 'policy.json')));
 const AUDIT_FILE = path.resolve(arg('audit', path.join(CONF_DIR, 'audit.jsonl')));
@@ -60,9 +125,10 @@ import { LIMITS, DESCRIPTORS, hello, listing, truncated, grepCap, grepResult,
          writeCap, editApply, bytesCap, bytesPayload }
   from './bridge-tools.mjs';
 import { makeConfine } from './bridge-confine.mjs';
-import { buildAgents, makeExecTools, makeEngine, patternKey, describe,
-         decisionName }
+import { GATED, buildAgents, makeExecTools, makeEngine, patternKey, describe,
+         decisionName, findPane }
   from './bridge-engine.mjs';
+import { MCP_PREFIX, mcpTools, startMcp } from './bridge-mcp.mjs';
 import { createTui } from './tui.mjs';
 
 const { MAX_READ, MAX_GREP_HITS } = LIMITS;
@@ -85,6 +151,16 @@ if (AGENTS_PATH) {
   }
 }
 
+let MCP = [];
+if (MCP_SPECS.length) {
+  try {
+    MCP = await startMcp(MCP_SPECS, (line) => console.error(line));
+  } catch (e) {
+    console.error(`portal bridge: ${e.message}`);
+    process.exit(2);
+  }
+  process.on('exit', () => { for (const c of MCP) c.close(); });
+}
 const confine = makeConfine(ROOT);
 
 function* walk(dir, depth = LIMITS.MAX_DEPTH) {
@@ -187,19 +263,25 @@ if (WRITE) {
   };
 }
 
-Object.assign(TOOLS, makeExecTools({ shell: SHELL, tmux: TMUX, agents: AGENTS,
-                                    claude: CLAUDE }));
+Object.assign(TOOLS, makeExecTools({ shell: SHELL, tmux: TMUX, pane: PANE,
+                                    agents: AGENTS, claude: CLAUDE, codex: CODEX }));
+Object.assign(TOOLS, mcpTools(MCP, (line) => console.error(line)));
 
 const CAPS = ['fs'];
 if (WRITE) CAPS.push('write');
 if (TMUX) CAPS.push('tmux');
 if (SHELL) CAPS.push('shell');
 if (CLAUDE) CAPS.push('claude');
+if (CODEX) CAPS.push('codex');
 if (Object.keys(AGENTS).length) CAPS.push('agent');
+if (MCP.length) CAPS.push('mcp');
 
+// Every forwarded MCP tool is ask-gated like the exec tools: it runs
+// outside --root and the bridge cannot know what it does.
 const engine = makeEngine({
   caps: CAPS,
   toolNames: () => Object.keys(TOOLS),
+  gated: new Set([...GATED, ...Object.keys(TOOLS).filter((n) => n.startsWith(MCP_PREFIX))]),
   policyFile: POLICY_FILE,
   auditFile: AUDIT_FILE,
   interactive: !DAEMON,
@@ -212,6 +294,7 @@ function log(line) {
   else console.log(line);
 }
 
+if (TMUX) log(PANE ? `[bridge] tmux tools via ${PANE}` : '[bridge] tmux tools via tmux directly');
 if (DAEMON) {
   log(`[bridge] daemon mode -- gated calls resolve from ${POLICY_FILE} only`);
 } else if (!tui) {

@@ -9,11 +9,13 @@ so the intent routing is exercised rather than bypassed.
 
 import asyncio
 import base64
+import contextlib
 import http.client
 import io
 import json
 import os
 import sys
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -30,8 +32,7 @@ FRAMES = json.loads(
     (Path(__file__).resolve().parent.parent / 'wire' / 'frames.json')
     .read_text())
 OUTBOUND_FRAMES = frozenset(FRAMES['outbound'])
-INBOUND_FRAMES = frozenset(FRAMES['inbound'])
-TURN_DONE = frozenset({'chat_final', 'chat_err'})
+TURN_DONE = frozenset({'chat_final', 'chat_err', 'chat_cut'})
 assert TURN_DONE <= OUTBOUND_FRAMES, (
     'TURN_DONE names a frame wire/frames.json does not declare')
 
@@ -136,6 +137,144 @@ class FakeHTTPS:
         return mock.patch('http.client.HTTPSConnection', self)
 
 
+AGENT_ENV = dict(AGENT_API='openai', AGENT_HOST='llm.test', AGENT_MODEL='m',
+                 AGENT_KEY='k', AGENT_STREAM=True)
+
+
+class HttpCase(unittest.TestCase):
+    """A faked HTTPS upstream and, when BACKEND is set, one backend."""
+    BACKEND = None
+
+    def setUp(self):
+        self.fake = FakeHTTPS()
+        self.patcher = self.fake.patch()
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        if self.BACKEND:
+            self.backend = self.BACKEND()
+
+
+class AgentCase(unittest.IsolatedAsyncioTestCase):
+    """Fresh rooms, a faked LLM and the standard agent config; ENV adds to
+    or overrides that config per suite."""
+    ENV = {}
+
+    async def asyncSetUp(self):
+        reset_rooms()
+        self.fake = FakeHTTPS()
+        self.patcher = self.fake.patch()
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        self.env = self.patch_env(**{**AGENT_ENV, **self.ENV})
+
+    def patch_env(self, **kw):
+        p = mock.patch.multiple(server, **kw)
+        p.start()
+        self.addCleanup(p.stop)
+        return p
+
+
+def reset_voices(case):
+    server._VOICES_CACHE[:] = [0.0, []]
+    case.addCleanup(lambda: server._VOICES_CACHE.__setitem__(
+        slice(None), [0.0, []]))
+
+
+@contextlib.asynccontextmanager
+async def voice(**kw):
+    """A FakeSpeaches and a PortalServer whose audio lane dials it."""
+    async with FakeSpeaches(**kw) as speaches, PortalServer() as portal:
+        with mock.patch.object(server, 'SPEACHES_WS', speaches.url):
+            yield speaches, portal
+
+
+def text_stream(pieces, finish_reason='stop'):
+    return ([openai_chunk({"role": "assistant", "content": ""})]
+            + [openai_chunk({"content": p}) for p in pieces]
+            + [openai_chunk({}, finish_reason=finish_reason)])
+
+
+def tool_stream(calls, pieces=()):
+    """An OpenAI SSE body that thinks in `pieces` and then calls `calls`."""
+    chunks = [openai_chunk({"role": "assistant", "content": ""})]
+    chunks += [openai_chunk({"content": p}) for p in pieces]
+    for i, (cid, name, args) in enumerate(calls):
+        chunks.append(openai_chunk({"tool_calls": [
+            {"index": i, "id": cid, "type": "function",
+             "function": {"name": name, "arguments": json.dumps(args)}}]}))
+    chunks.append(openai_chunk({}, finish_reason="tool_calls"))
+    return chunks
+
+
+def tool_call_stream(name, args):
+    return tool_stream([("call_w", name, args)])
+
+
+def anthropic_stream(calls=(), text='', stop='tool_use'):
+    """An Anthropic SSE body that says `text` and then calls `calls`."""
+    frames = []
+    idx = 0
+    if text:
+        frames += [
+            {"type": "content_block_start", "index": idx,
+             "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": idx,
+             "delta": {"type": "text_delta", "text": text}},
+            {"type": "content_block_stop", "index": idx}]
+        idx += 1
+    for cid, name, args in calls:
+        frames += [
+            {"type": "content_block_start", "index": idx,
+             "content_block": {"type": "tool_use", "id": cid,
+                               "name": name, "input": {}}},
+            {"type": "content_block_delta", "index": idx,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": json.dumps(args)}},
+            {"type": "content_block_stop", "index": idx}]
+        idx += 1
+    frames.append({"type": "message_delta", "delta": {"stop_reason": stop}})
+    return frames
+
+
+def anthropic_text_stream(text):
+    return anthropic_stream(text=text, stop='end_turn')
+
+
+def kinds(frames):
+    return [f.get('t') for f in frames]
+
+
+def deltas(frames):
+    return ''.join(f['text'] for f in frames if f.get('t') == 'chat_delta')
+
+
+def final(frames):
+    finals = [f for f in frames if f.get('t') == 'chat_final']
+    assert len(finals) == 1, 'expected exactly one chat_final, got %d' % len(finals)
+    return finals[0]['text']
+
+
+def says(frames):
+    return [f['text'] for f in frames if f.get('t') == 'say']
+
+
+def spoken_texts(events):
+    """What actually reached the synthesiser, in order."""
+    return [e['item']['content'][0]['text']
+            for e in events if e.get('type') == 'conversation.item.create']
+
+
+def sans_tag(frame):
+    """chat_final carries a per-attempt trajectory tag (a fresh uuid), so
+    equality asserts strip it and pin everything that is deterministic."""
+    f = dict(frame)
+    f.pop("tag", None)
+    # The closing frame also carries the room's context split, a count that
+    # moves with every prompt change; the ring's own tests pin it.
+    f.pop("context", None)
+    return f
+
+
 REPLY = ["The build finished ", "in forty seconds. ", "Nothing else to report."]
 WHOLE = ''.join(REPLY)
 
@@ -177,6 +316,12 @@ EXEC_BRIDGE_TOOLS = [
          "pane": {"type": "string"},
          "cmd": {"type": "string"},
          "timeout_s": {"type": "number"}}}},
+    {"name": "tmux_wait", "description": "wait for a pattern on a pane",
+     "input_schema": {"type": "object", "properties": {
+         "pane": {"type": "string"},
+         "marker": {"type": "string"},
+         "timeout_s": {"type": "number"},
+         "lines": {"type": "number"}}}},
     {"name": "tmux_send", "description": "send raw keys to a pane",
      "input_schema": {"type": "object", "properties": {
          "pane": {"type": "string"},

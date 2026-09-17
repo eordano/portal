@@ -12,7 +12,6 @@ import unittest
 import fakes
 from fakes import (PortalServer, attach_bridge, recv_json, serve_tool_calls)
 
-import server
 import portal_mcp
 
 
@@ -107,6 +106,27 @@ class ToolsLane(unittest.IsolatedAsyncioTestCase):
             self.assertIn('claude_ask', names)
             await ws.send(json.dumps({"t": "call", "id": "c9",
                                       "name": "claude_ask",
+                                      "input": {"pane": "0:3.2",
+                                                "prompt": "what broke?"}}))
+            await serve_tool_calls(bridge, 1, reply='\u25cf The lockfile drifted.')
+            res = await lane_frame(ws, 'result')
+            self.assertFalse(res['is_error'])
+            self.assertIn('lockfile drifted', res['content'])
+            for sock in (ws, bridge):
+                await sock.close()
+
+    async def test_reaching_another_codex_session_survives_the_hello_filter(self):
+        async with PortalServer() as portal:
+            ws, _ = await open_tools(portal, 'tl-codex')
+            bridge = await attach_bridge(portal, 'tl-codex', ws,
+                                         tools=[{**t, "name": t["name"].replace("claude_", "codex_")} for t in CLAUDE_TOOLS])
+            await ws.send(json.dumps({"t": "tools"}))
+            snap = await lane_frame(ws, 'tools')
+            names = [t['name'] for t in snap['tools']]
+            self.assertIn('codex_list', names)
+            self.assertIn('codex_ask', names)
+            await ws.send(json.dumps({"t": "call", "id": "c9",
+                                      "name": "codex_ask",
                                       "input": {"pane": "0:3.2",
                                                 "prompt": "what broke?"}}))
             await serve_tool_calls(bridge, 1, reply='\u25cf The lockfile drifted.')

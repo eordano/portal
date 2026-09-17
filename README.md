@@ -77,8 +77,10 @@ Configuration is entirely environment variables:
 | `PORTAL_AGENT_TOOL_STEPS` | `8` | Tool rounds per turn, when no audio lane is live, before the model must answer from what it read |
 | `PORTAL_AGENT_THINKING` | `off` | `on` asks the model to think before it answers, and shows the reasoning. Per-room override from the settings sheet |
 | `PORTAL_AGENT_THINK_BUDGET` | `0` | Non-zero picks Anthropic's pre-4.6 `budget_tokens` spelling of thinking, clamped to leave the answer room inside `max_tokens`; `0` asks for adaptive thinking |
-| `PORTAL_META` | `1` | With a live audio lane the model drives its own turn through `say`/`end_turn` tools; `0` switches the mechanism off |
+| `PORTAL_META` | `1` | With a live audio lane the model drives its own turn through `say`/`end_turn` tools (`end_turn` takes an optional `text`, spoken first, so a short answer and its end are one call; a line already said this turn is never voiced twice, and calls stacked after `end_turn` in one message do not run); `0` switches the mechanism off |
 | `PORTAL_META_STEPS` | `50` | Tool rounds per voice-lane turn; the model is expected to call `end_turn` well before the cap |
+| `PORTAL_SUBAGENTS_MAX` / `PORTAL_SUBAGENT_STEPS` | `4` / `8` | Sub-agents one `spawn_agents` call may run at once, and the tool rounds each gets |
+| `PORTAL_SUBAGENT_TIMEOUT` | `600` | Seconds before a sub-agent is abandoned and its report replaced by the failure |
 | `PORTAL_TOOL_DELTA_EVERY` | `0.15` | Seconds between `tool_delta` frames while a tool call's arguments stream in; first fragment and completed document always go |
 | `PORTAL_AGENT_RETRIES` / `PORTAL_AGENT_RETRY_DELAY` | `2` / `0.8` | Retries, and their growing pause, for a call that fails transiently |
 | `PORTAL_AGENT_WARMUP_WAIT` / `PORTAL_AGENT_WARMUP_POLL` | `180` / `5` | How long a turn waits out an upstream that is still loading its models, and how often it re-asks while it does |
@@ -89,6 +91,8 @@ Configuration is entirely environment variables:
 | `PORTAL_ADMIN_TOKEN` | unset | Required on `?intent=admin` once set. Set it whenever a reverse proxy fronts the port: the lane's other gate is a loopback peer check, and a same-host proxy makes every remote peer loopback |
 | `PORTAL_DATA_DIR` | unset | Directory for the per-room trajectory store. Unset means no store: the memory tools are not offered and nothing is written to disk |
 | `PORTAL_ROOM_TTL` / `PORTAL_ROOM_SWEEP_EVERY` | `3600` / `300` | Seconds a room with no clients, bridge, audio lane or running turn is kept, and how often the sweep runs |
+| `PORTAL_CODE_TOKEN` | unset | Switches on the `?intent=code` lane and the model's patch tools, with `PORTAL_DATA_DIR` set. The settings sheet's Code tab needs it to read or change the portal's own files. The patch tools reach the model only in a room whose composer wrench is pressed: four tool schemas on every call is a cost a room opts into |
+| `PORTAL_PATCH_MAX_BYTES` | `2097152` | Ceiling on one patch's stored JSON |
 
 `PORTAL_UPSTREAM` has no default on purpose: point it at your own Whisper, or
 dictation answers 503. The server says so once at startup.
@@ -168,7 +172,32 @@ Styling is entirely CSS custom properties -- `--pd-size`, `--pd-bg`, `--pd-fg`,
 for the default body-level button. The button is targetable as
 `.pd-mic[data-state=…][data-recording=true|false]`.
 
+## Several sessions in one room
+
+Open the same room from as many browsers as you like; they share the record
+and see each other's turns. The rules that keep that simple:
+
+- Every sent message is echoed to the other tabs as it is recorded, and a tab
+  that joins mid-turn gets the record first, then the rest of the turn.
+- One tab speaks at a time: the room has one audio lane. A new microphone
+  takes it over and the old tab is told so; a tab that only wants replies
+  read aloud is told another device is playing them, and shows text instead.
+- One console bridge per room; a newer bridge replaces the older one, whose
+  calls in flight fail with a reason instead of hanging.
+- A tab that stops reading (backgrounded, offline) is dropped after
+  `PORTAL_SEND_TIMEOUT` seconds (3) so it never holds the turn for the rest.
+- Speaking over a running answer interrupts it the moment your first words
+  are recognised (a partial transcript, so a cough does not count): the turn
+  is cut at the upstream socket, its bubble closes with what had streamed
+  (kept in the record, marked as cut off), queued speech is dropped, and the
+  utterance runs next once it completes. Typed messages still queue.
+
 ## Console bridge
+
+Run `portal --help` (or `node static/connect.mjs --help` from this directory)
+for connection options, agent flags, permission settings, and examples.
+`-h` also works. Help exits without connecting or loading the supplied root
+or configuration. Invalid options and missing values report a usage error.
 
 `static/connect.mjs` is a client-side tool, not part of the server: run it from
 a project directory and the chat agent gains `list_dir` / `read_file` /
@@ -187,10 +216,19 @@ group of tools, and nothing outside `--root` is reachable without one:
 |------|------|-------|
 | *(none)* | `list_dir`, `read_file`, `read_bytes`, `grep` | inside `--root` |
 | `--write` | `write_file`, `edit_file` | inside `--root` |
-| `--tmux` | `tmux_list`, `tmux_read`, `tmux_run`, `tmux_send` | any tmux pane on the host |
+| `--tmux` | `tmux_list`, `tmux_read`, `tmux_run`, `tmux_wait`, `tmux_send` | any tmux pane on the host |
+| `--codex` | `codex_list`, `codex_ask` | Codex sessions in tmux on the host |
 | `--claude` | `claude_list`, `claude_ask` | other Claude Code sessions on the host |
 | `--shell` | `sh_run` | the whole account |
 | `--agents <file>` | `agent_run` | the agents that file names |
+| `--mcp <spec>` | `mcp_<server>_<tool>` for every tool the server lists | whatever that MCP server reaches |
+
+`--mcp` (repeatable) starts or dials a [Model Context Protocol](https://modelcontextprotocol.io)
+server and forwards its tools under their own schemas: `--mcp "unity-explorer-mcp"`
+runs a stdio server, `--mcp "https://host/mcp"` speaks streamable HTTP, and
+`--mcp "unity=npx -y some-mcp"` names the server explicitly (the name is also
+the middle of every tool name). Tool results come back as text; image blocks
+are described, not shown.
 
 Everything past `--write` runs outside `--root`, so those calls are *ask-gated*:
 the bridge holds the call and asks you, in the terminal it is running in, for up
@@ -204,6 +242,13 @@ A remembered prefix covers the same command with more arguments
 goes to a shell, so a remainder carrying `; & | $ \` ( ) < >` or a newline is a
 second command wearing an approved name, and it goes back to you. Deny prefixes
 are not narrowed that way -- there, matching more is the point.
+
+With `--tmux`, the pane tools shell out to the operator's `pane` wrapper when
+one is on PATH (`pane ls`, `pane read`, `pane run`, `pane wait`), so the bridge
+and the human drive panes through the same binary and see the same output;
+`--pane <path>` or `PORTAL_PANE` names it explicitly, `--no-pane` keeps the
+built-in tmux calls. `tmux_send` is always raw `tmux send-keys`: a bare key name
+like `C-c` is the one thing `pane` cannot type.
 
 On a TTY the bridge draws a terminal UI for that queue: pending asks, a live
 activity feed, and an editor for the policy. `--daemon` (assumed when stdout is
@@ -228,7 +273,35 @@ Alongside `read_file`, `read_bytes` returns a file's raw bytes as
 `{"b64", "mime", "size"}` (4MB cap, refused rather than truncated), so images
 survive the trip -- that is what the MCP shim turns into inline screenshots.
 
+## Reaching Codex sessions
+
+Add `--codex` to enable `codex_list` and `codex_ask`. It can be used on its
+own or together with `--claude`. The connection sheet offers **Find Codex
+sessions** and **Message a Codex session** when those tools are connected.
+
+Discovery recognizes the Codex composer and model/context footer even behind
+SSH or a sandbox. Messaging uses bracketed paste and waits for the reply;
+busy panes, approval dialogs, and existing drafts are refused. Unknown screen
+layouts are refused too. Replies contain visible terminal output only, so ask
+for short answers. Both tools use the bridge's console permission policy.
+
 ## Reaching other Claude Code sessions
+
+In the main page, open the folder button to **Connect a folder or agents**.
+The sheet shows a command for the current room; run it from
+`static/` on the machine hosting your tmux sessions:
+
+```sh
+node connect.mjs --server wss://portal.decent.dev --room YOUR_PRIVATE_ROOM --root . --tmux --claude --codex
+```
+
+Keep the bridge running and approve tool requests in its terminal. Once
+connected, **Summarize pane activity**, **Find Claude sessions**, and
+**Message a Claude session** prepare editable messages to review and send.
+The summary reads visible output from any pane, including Codex or remote
+agents; Claude messaging uses `claude_ask` and refuses busy sessions. Output
+that has scrolled away is unavailable. Add `--agents /path/to/agents.json`
+to connect a named command-line agent instead.
 
 `--claude` adds two tools that treat the Claude Code sessions already running on
 the bridge host as peers you can talk to:
@@ -311,6 +384,21 @@ stopping at "that isn't in this repo" after reading one file. With no bridge it
 says plainly that there is no file access, so the answer is "no folder is
 attached" rather than a guess.
 
+The folder prompt encourages multiple independent tool calls in one response,
+such as searches for different terms or reads of known files. This saves model
+round trips; tool execution remains sequential. Calls that depend on earlier
+results, and state-changing actions, stay in separate rounds.
+
+Each assistant bubble shows the upstream's input, output and cached token
+counts for the model call that produced it, including after reconnecting.
+Several bubbles from one call share those counts; they are not separate costs.
+When the upstream supplies no usage, the bubble says so. The context chip
+shows the current token count, and its details name the auto-compress threshold
+separately from the model's context capacity.
+
+Settings → Voice puts the voice and speed selectors first. If this server has
+no audio upstream, the controls remain visible but disabled with an explanation.
+
 A turn that spends its `PORTAL_AGENT_TOOL_STEPS` rounds does not end there: the
 last call goes out without tools, so eight rounds of reading come back as an
 answer that says what it did not get to, rather than `(stopped)`.
@@ -319,9 +407,22 @@ Reasoning reaches the page on its own frame, `think_delta`, keyed on the block
 it belongs to so two thoughts in one turn stay two thoughts. The page folds
 them behind one button above the answer -- pressed, it shows what the model
 worked through between its tool calls and before it replied. It is never queued
-for the speaker, and an OpenAI-shaped model's reasoning never re-enters
-history, where the next request would be billed for it and some servers reject
-it outright.
+for the speaker. Each turn's thought is kept on its own history entry as
+portal-local state, so a client joining later sees the same folds, but only the
+current turn's thinking blocks ever go back upstream: finished turns are sent
+without them, where the next request would be billed for them and some servers
+reject them outright.
+
+Pictures follow the same rule. A capture rides the message it was attached to,
+and a shared screen sends one frame with each message -- typed or spoken, and
+only when the screen changed materially since the last frame sent, judged by a
+coarse pixel probe in the browser. On the wire only the newest four picture
+messages keep their images; older ones go out as their text alone, so a
+conversation held over a shared screen does not grow by a screenshot per turn.
+A spoken question is a turn the server starts from the audio lane, where the
+browser's pending captures are invisible, so the page ships them ahead on the
+chat lane as a `park` frame the moment speech starts, and the server folds them
+into whichever turn comes next.
 
 What that costs, and how it is asked for, differs by backend. An Anthropic host
 is asked only when thinking is on, and then with `display: summarized` -- the
@@ -349,6 +450,176 @@ the model saying everything twice. What survives all the attempts reaches the
 reader as a sentence, with the upstream's own words in parentheses, instead of
 a raw `litellm.MidStreamFallbackError` traceback.
 
+### Sub-agents
+
+In a voice-lane turn with something to delegate to -- a bridge with file
+tools, the web tools, or the code lane -- the model also gets `spawn_agents`:
+up to `PORTAL_SUBAGENTS_MAX` briefs run at once, each as its own agent loop
+with a fresh history, `PORTAL_SUBAGENT_STEPS` tool rounds and only the room's
+read-only tools (`list_dir`/`read_file`/`read_bytes`/`grep`, `fetch_url`/
+`web_search`, `code_search`/`code_read`). A child cannot `say`, write, remember
+or spawn; its calls show in the room's tool fold under its label, and its last
+text comes back as one `## label` section of the parent's tool result. A brief
+must be self-contained, since a child sees none of the conversation.
+
+### Calls leaked as text still run
+
+Some upstreams answer a tool round with the call written into the text as
+`<tool_call>{...}` markup instead of a structured call, often unterminated
+and repeated. Portal recovers such envelopes for its own tools (voice,
+memory, code, web, sub-agents) and runs them under the usual validation;
+bridge tools are never run from text, since they touch the user's machine.
+A call whose *name* is itself an envelope, another upstream parser slip, is
+taken apart the same way.
+
+### Rejected calls cost one round, not the turn
+
+Every tool call is checked against the offered schema before anything runs:
+an undeclared argument (`read_file` with an invented `start_line`), a missing
+required one, a wrong type or an unoffered tool comes back as an error result
+naming the declared shape, and nothing reaches the bridge. The model sees that
+error on its very next call only. Once it has answered, a round that was
+nothing but rejected calls (or leaked `<tool_call>` markup, which plain chat
+now retries twice like a voice turn) is marked `void` in the room's history:
+the reader still sees it, `wire_history` never sends it upstream again, and
+a mixed round keeps its good results while the rejections shrink to a stub.
+
+## Patches: the portal changing itself
+
+Ask the assistant for a feature in the app it is running in and it can file
+one, as a *patch*: a named change kept under `PORTAL_DATA_DIR/patches`, carrying
+whole replacement copies of any of the portal's own text files -- the four
+Python modules, or anything under `static/` -- and/or a piece of client
+JavaScript. The model locates relevant source with `code_search`, reads it
+with `code_read`, files the change with `patch_propose`, and tells the user where to look; it can never switch a
+patch on. That is done in Settings > Code, which opens the `?intent=code` lane
+with `PORTAL_CODE_TOKEN`: every patch is listed with its diff against the store
+copy, toggled, edited or deleted, and any served file can be opened, edited and
+saved as a new patch by hand.
+
+`code_search` accepts a literal string or several strings in `queries` (matching
+any, case-insensitively), an optional exact `path`, and surrounding `context`
+lines. It searches the served code, including enabled patches, and returns
+line numbers with overlapping context merged. Results are bounded to 40
+matching lines by default and 20000 characters; a truncated search asks for
+a narrower query. The agent is instructed to search first and read the
+relevant sections, batching independent calls in one round. `code_read`
+lists line and character counts when no path is given; with a path, omitting
+`lines` reads up to 60000 characters, with an explicit continuation line if
+truncated. `end` is an inclusive last line and can be used instead of the
+`lines` count. There is no 200-line read limit.
+
+Use `code_search` with `definitions: true` to search function/class names
+without callers or documentation. `queries: ""` lists names in a selected
+file. Results give read ranges: exact for Python, approximate navigation
+hints for JavaScript. Repeated unchanged reads are suppressed, and the read
+tool pauses for one round so the agent can edit or search elsewhere.
+
+The editing harness uses [hashline addresses](https://stencil.so/blog/the-harness-problem):
+reads and searches return `LINE:HASH|source` lines and a file `revision`.
+Portal retains the revision and hashes of the lines actually shown during
+that turn. The model supplies a flat edit; for `2:edc|  return false;`:
+
+```json
+{"path": "static/app.js", "start": 2, "text": "  return true;"}
+```
+
+`start` and optional inclusive `end` are line numbers. Portal fills the saved
+revision and anchors, plus a patch name/title shared by calls in that turn.
+Unread or clipped lines cannot become numeric edit targets. New reads at a
+changed revision invalidate earlier anchors. A concurrent change rejects the
+proposal and asks the model to read again; full revisions protect range
+interiors and short-hash collisions. Snapshots never cross turns or rooms.
+
+`replace` is the default; empty `text` deletes. `insert_before` and
+`insert_after` insert at `start` and do not take `end`. Empty files expose
+line 0 for insertion. A second proposal for the same file replaces its earlier
+proposal; combine that file's edits into one range. Existing clients can still
+use explicit `revision`/`LINE:HASH` batches or exact-string `edits`. Agent
+proposals must parse their Python and JavaScript before being saved, and stay
+disabled. The packaged server includes Node.js for syntax checking; direct
+Python runs can set `PORTAL_NODE` or put `node` on `PATH`.
+
+For `llm.decent.dev`, code work switches after the first code tool to a
+focused JSON action loop that bypasses the gateway's native tool parser.
+It retains the system instructions and translates actions into the same
+validated dispatcher. A schema constrains action fields, and this gateway
+profile explicitly enables reasoning before the JSON output. Other hosts keep native tools. Set
+`PORTAL_CODE_PROTOCOL=json` or `tools` to override the default `auto` profile.
+Only offered code tools and a finish action are available in this loop. Each
+decision receives a readable context packet with the original instructions,
+tool evidence, a source-derived browser function index, and the user request.
+Source newlines and image parts are preserved. This flat transport uses `|`
+between literal search alternatives and supports insertion actions. Native
+`code_search` strings keep their literal semantics.
+
+For OpenAI-compatible hosts that emit a complete code-tool call as text,
+Portal accepts only a whole JSON `<tool_call>` envelope naming an offered
+code tool. It does not repair JSON, extract calls from prose, or recover
+bridge/voice tools this way. Recovered calls use the same validators. Empty
+or malformed responses get two bounded recovery attempts.
+
+Run the live acceptance suite explicitly (requires network access):
+
+```sh
+nix develop --command python3 tests/live_code.py --out /tmp/portal-live-run
+```
+
+It tests four isolated cases against `llm.decent.dev` (`llm-default`): composer
+whitespace and attachments, activity summaries, rate clamping, and stale-edit
+recovery. It uses the actual agent/WebSocket loop and real LLM responses;
+only audio is simulated. Each baseline must fail, and proposals must parse
+and pass behavior checks. Requests, SSE, diffs and results remain in the output
+directory. No patches are activated. Add `--case` or `--model` to select a
+single case or another model.
+
+What switching on does depends on what the patch carries. A `static/` file is
+served patched from the next request. Client JavaScript is a function body run
+with a `portal` object (`$`, `state`, `cfg`, `render()`, `add()`, `send()`,
+`on('frame', fn)`) and returns a function that undoes it; enabled patches ship
+with the page through `/patches.js`, and a `patch` frame moves one live in
+every open tab, applied or undone without a reload. A module needs a restart --
+the Code tab offers one -- and the store copy of `server.py` then writes every
+module to `PORTAL_DATA_DIR/live`, patched copies over store copies, and execs
+itself from there under a boot mark naming the patches. The mark is removed once
+the server is up; a launch that never got there leaves it, and the next launch
+switches those patches off and boots the store copy, so a broken `server.py`
+costs one restart, not a crash loop. Each copy also records the hash of the
+store file it was written against: after a deploy that moved the file, the copy
+shows as *stale* and is not applied until someone re-bases it.
+
+A patch that boots but breaks the page has a way back: `/safe-mode` sets a
+cookie under which that browser is served store copies of every static file and
+an empty patch list, with a banner offering `/safe-mode/off`. The server and
+every other browser keep the patches; the point is only that the Code tab is
+always reachable to switch the culprit off. A module patch that boots but
+misbehaves is switched off there too, followed by a restart; only one that
+breaks the code lane itself needs the host -- remove its file under
+`PORTAL_DATA_DIR/patches` and restart the service.
+
+## Writing
+
+One voice across the page, the prompts and this document: a good colleague's
+notes. The rules, so that patches and future sessions keep to it:
+
+- The answer first, then only what it needs. No greetings, praise, apologies
+  or exclamation marks anywhere: not in the page, not in the model's replies.
+- Second person, present tense, plain words over jargon. No contractions.
+- Section labels in the settings sheet are lowercase (`skills`, `presets`);
+  control labels are sentence case (`Reply voice`). Every control gets one
+  explanatory paragraph under it, in full sentences, saying what it does and
+  what changing it costs.
+- An error names what did not happen and, when there is one, the way out:
+  "Not connected -- your message was not sent", with a retry beside it.
+- Asides use `--`; the docs are kept ASCII.
+- Empty states are a short fact ("None yet."), never a prompt to act.
+- The model is told the same register (`AGENT_SYSTEM`): answer first, say
+  what was done, what was not and what is uncertain. In voice mode it says
+  one line before anything that takes a while, works in silence, then says
+  one line with the result (`META_BRIEF`).
+- Commit subjects read `portal: what changed`, lowercase; the body says why,
+  in prose.
+
 ## Security model
 
 Portal has **no authentication**. Chat rooms are created on demand by name, so
@@ -358,6 +629,13 @@ whatever it advertises, directly so via the `?intent=tools` lane, no LLM in
 between. Put it behind a reverse proxy that authenticates, bind it to a private
 interface, or use unguessable room names; do not expose it to the open internet
 as-is.
+
+The code lane is the one place that trust is not enough on its own: a patched
+`server.py` runs with the service's own environment, keys and bridge access.
+The lane and the model's patch tools exist only with `PORTAL_CODE_TOKEN` set,
+the token rides the `?intent=code` handshake and is compared in constant time,
+and the model's proposals are stored switched off -- a person with the token
+enables them.
 
 "Anyone who can reach the port" includes a web page the reader merely visits:
 the same-origin policy does not apply to WebSockets, so without a check any

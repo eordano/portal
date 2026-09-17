@@ -5,13 +5,15 @@ import json
 import unittest
 from unittest import mock
 
-from fakes import (TURN_DONE, FakeSpeaches, PortalServer, collect_until_any, open_chat,
-                   tool_results)
+from fakes import text_stream, tool_stream
+import fakes
+from fakes import (TURN_DONE, PortalServer, collect_until_any, drain_for,
+                   open_chat, tool_results)
 
 import server
 
-from test_chat import ChatCase, text_stream
-from test_meta import MetaCase, tool_stream
+from test_chat import ChatCase
+from test_meta import MetaCase
 
 PNG = base64.b64decode(
     b'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM'
@@ -189,16 +191,15 @@ class OcrToolTest(MetaCase):
     async def meta_turns(self, room, *bodies):
         """Each body as one chat turn on a live audio lane; returns the last
         turn's frames."""
-        async with FakeSpeaches() as speaches, PortalServer() as portal:
-            with mock.patch.object(server, 'SPEACHES_WS', speaches.url):
-                chat = await open_chat(portal, room)
-                audio = await self.open_audio(portal, speaches, room)
-                for body in bodies:
-                    await chat.send(json.dumps({"t": "chat", **body}))
-                    frames = await collect_until_any(chat,
-                                                     TURN_DONE)
-                await audio.close()
-                await chat.close()
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, room)
+            audio = await self.open_audio(portal, speaches, room)
+            for body in bodies:
+                await chat.send(json.dumps({"t": "chat", **body}))
+                frames = await collect_until_any(chat,
+                                                 TURN_DONE)
+            await audio.close()
+            await chat.close()
         return frames
 
     async def test_a_native_capture_is_re_read_by_the_ocr_tool(self):
@@ -309,3 +310,79 @@ class FailedImageTurnTest(ChatCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ParkedCaptureTest(ChatCase):
+    """The voice lane starts its turns on the server, where the browser's
+    pending captures were never seen: a park frame holds them for the next
+    turn that carries a message."""
+
+    async def test_a_parked_capture_rides_the_next_turn(self):
+        self.fake.push_sse(text_stream(["a red square"]))
+        async with PortalServer() as portal:
+            ws = await open_chat(portal, 'park1')
+            await ws.send(json.dumps({"t": "chat", "park": True,
+                                      "images": [PNG_URL], "capture": "image"}))
+            await ws.send(json.dumps({"t": "chat", "text": "what is this"}))
+            await collect_until_any(ws, TURN_DONE)
+            await ws.close()
+        chat = [r for r in self.fake.requests if r['path'].endswith('/chat/completions')]
+        self.assertEqual(len(chat), 1)
+        parts = user_message(chat[-1]['payload'])['content']
+        self.assertEqual([p['type'] for p in parts], ['text', 'image_url'])
+        self.assertEqual(parts[0]['text'], 'what is this')
+
+    async def test_parking_starts_no_turn_by_itself(self):
+        async with PortalServer() as portal:
+            ws = await open_chat(portal, 'park2')
+            await ws.send(json.dumps({"t": "chat", "park": True, "images": [PNG_URL]}))
+            frames = await drain_for(ws, 0.5)
+            await ws.close()
+        self.assertNotIn('chat_start', [f.get('t') for f in frames])
+        self.assertEqual(self.fake.requests, [])
+
+    async def test_parked_file_text_leads_the_spoken_words(self):
+        self.fake.push_sse(text_stream(["ok"]))
+        async with PortalServer() as portal:
+            ws = await open_chat(portal, 'park3')
+            await ws.send(json.dumps({"t": "chat", "park": True,
+                                      "text": "[file a.txt]\nhello"}))
+            await ws.send(json.dumps({"t": "chat", "text": "summarize it"}))
+            await collect_until_any(ws, TURN_DONE)
+            await ws.close()
+        chat = [r for r in self.fake.requests if r['path'].endswith('/chat/completions')]
+        self.assertEqual(user_message(chat[-1]['payload'])['content'],
+                         "[file a.txt]\nhello\n\nsummarize it")
+
+
+def pictured(text):
+    return {"role": "user", "content": [
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": PNG_URL}}]}
+
+
+class StaleCaptureTest(unittest.TestCase):
+    """A screen shared frame by frame would otherwise fill the context with
+    stale screens: only the newest RECENT_IMAGES_MAX picture messages keep
+    their images on the wire, and the stored history keeps every one."""
+
+    def test_only_the_newest_picture_messages_keep_their_images(self):
+        history = []
+        for i in range(6):
+            history.append(pictured(f"q{i}"))
+            history.append({"role": "assistant", "content": f"a{i}"})
+        wire = server.wire_history(history)
+        kept = [m for m in wire if server.has_images(m)]
+        self.assertEqual(len(kept), server.RECENT_IMAGES_MAX)
+        self.assertEqual(wire[0]['content'], [{"type": "text", "text": "q0"}])
+        self.assertTrue(server.has_images(history[0]))
+
+    def test_a_picture_only_message_keeps_a_placeholder(self):
+        history = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": PNG_URL}}]}]
+        for i in range(server.RECENT_IMAGES_MAX):
+            history.append({"role": "assistant", "content": "a"})
+            history.append(pictured(f"q{i}"))
+        first = server.wire_history(history)[0]['content']
+        self.assertEqual(first[0]['type'], 'text')
+        self.assertIn('earlier capture', first[0]['text'])

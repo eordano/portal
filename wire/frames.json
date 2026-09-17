@@ -4,7 +4,12 @@
     "audio_err": { "lanes": ["audio"], "web": "read", "rock": "audio" },
     "auto": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
     "bridge": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "chat_call": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
     "chat_delta": {
+      "lanes": ["chat"], "web": "read", "rock": "chat",
+      "fields": { "text": "required" }
+    },
+    "chat_cut": {
       "lanes": ["chat"], "web": "read", "rock": "chat",
       "fields": { "text": "required" }
     },
@@ -24,10 +29,28 @@
     "chat_start": { "lanes": ["chat"], "web": "read", "rock": "chat" },
     "chat_user": { "lanes": ["chat"], "web": "read", "rock": "chat" },
     "chime": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "code_err": {
+      "lanes": ["code"], "web": "read", "rock": "ignored",
+      "fields": { "e": "required" }
+    },
+    "code_ok": {
+      "lanes": ["code"], "web": "read", "rock": "ignored",
+      "fields": { "op": "required", "name": "optional" }
+    },
     "config_err": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
     "config_ok": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "prompt_ok": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "compacted": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "context": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": { "context": "required" }
+    },
     "dictated": { "lanes": ["audio"], "web": "read", "rock": "audio" },
     "evicted": { "lanes": ["audio"], "web": "read", "rock": "audio" },
+    "file": {
+      "lanes": ["code"], "web": "read", "rock": "ignored",
+      "fields": { "path": "required", "text": "required", "patch": "optional" }
+    },
     "feedback_ack": {
       "lanes": ["chat"], "web": "read", "rock": "ignored",
       "fields": { "tag": "required", "label": "required" },
@@ -36,14 +59,15 @@
     "heard_nothing": { "lanes": ["audio"], "web": "read", "rock": "audio" },
     "history": {
       "lanes": ["chat"], "web": "read", "rock": "chat",
-      "fields": { "items": "required", "reset": "optional" },
+      "fields": { "items": "required", "reset": "optional", "compact": "optional" },
       "items": {
         "role": "required", "text": "required",
-        "tag": "optional", "fb": "optional"
+        "tag": "optional", "fb": "optional", "thinking": "optional"
       }
     },
     "log": { "lanes": ["session"], "web": "read", "rock": "ignored" },
     "models": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
+    "ocr_adapter": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
     "ocr_attach_ok": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
     "ocr_correct_ok": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
     "ocr_delta": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
@@ -52,6 +76,8 @@
     "ocr_meta": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
     "ocr_phase": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
     "ocr_region": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_train": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
+    "ocr_train_ok": { "lanes": ["ocr"], "web": "read", "rock": "ignored" },
     "partial": { "lanes": ["audio"], "web": "read", "rock": "audio" },
     "reset_ok": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
     "result": {
@@ -59,6 +85,18 @@
       "fields": { "id": "required", "content": "required", "is_error": "required" }
     },
     "rooms": { "lanes": ["admin"], "web": "ignored", "rock": "ignored" },
+    "patch": {
+      "lanes": ["chat"], "web": "read", "rock": "ignored",
+      "fields": { "name": "required", "enabled": "required", "js": "optional" }
+    },
+    "patch_detail": {
+      "lanes": ["code"], "web": "read", "rock": "ignored",
+      "fields": { "name": "required", "client_js": "required", "diffs": "required" }
+    },
+    "patches": {
+      "lanes": ["code"], "web": "read", "rock": "ignored",
+      "fields": { "patches": "required", "live": "required", "running": "required", "restart": "required" }
+    },
     "say": {
       "lanes": ["chat"], "web": "read", "rock": "chat",
       "fields": { "text": "required" }
@@ -75,11 +113,15 @@
     "think_delta": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
     "tool": {
       "lanes": ["chat"], "web": "read", "rock": "ignored",
-      "fields": { "id": "required", "name": "required", "input": "required" }
+      "fields": { "id": "required", "name": "required", "input": "required", "agent": "optional" }
     },
     "tool_call": {
       "lanes": ["bridge"], "web": "read", "rock": "ignored",
       "fields": { "id": "required", "name": "required", "input": "required" }
+    },
+    "tree": {
+      "lanes": ["code"], "web": "read", "rock": "ignored",
+      "fields": { "files": "required" }
     },
     "tool_delta": {
       "lanes": ["chat"], "web": "read", "rock": "ignored",
@@ -89,7 +131,8 @@
       "lanes": ["chat"], "web": "read", "rock": "ignored",
       "fields": {
         "id": "required", "name": "required", "ok": "required",
-        "bytes": "required", "preview": "required"
+        "bytes": "required", "preview": "required", "text": "required",
+        "agent": "optional"
       }
     },
     "tools": { "lanes": ["tools"], "web": "ignored", "rock": "ignored" },
@@ -106,12 +149,20 @@
       "lanes": ["chat"],
       "fields": {
         "text": "optional", "images": "optional",
-        "capture": "optional", "answer": "optional"
+        "capture": "optional", "answer": "optional", "park": "optional"
       }
     },
     "clear": { "lanes": ["session"] },
     "config": { "lanes": ["chat"] },
+    "prompt": { "lanes": ["chat"] },
+    "compact": { "lanes": ["chat"] },
+    "compact_edit": { "lanes": ["chat"] },
+    "adapter": {
+      "lanes": ["ocr"],
+      "fields": { "op": "required", "name": "optional" }
+    },
     "attach": { "lanes": ["ocr"], "fields": { "sha": "required" } },
+    "train": { "lanes": ["ocr"], "fields": { "pages": "optional" } },
     "correct": {
       "lanes": ["ocr"],
       "fields": {
@@ -143,6 +194,21 @@
       "fields": { "id": "required", "content": "optional", "is_error": "optional" }
     },
     "tools": { "lanes": ["tools"] },
-    "tune": { "lanes": ["audio"] }
+    "tree": { "lanes": ["code"] },
+    "tune": { "lanes": ["audio"] },
+    "read": { "lanes": ["code"], "fields": { "path": "required", "patch": "optional" } },
+    "patches": { "lanes": ["code"] },
+    "patch_get": { "lanes": ["code"], "fields": { "name": "required" } },
+    "patch_put": {
+      "lanes": ["code"],
+      "fields": {
+        "name": "required", "title": "optional", "note": "optional",
+        "client": "optional", "files": "optional", "edits": "optional",
+        "enabled": "optional"
+      }
+    },
+    "patch_set": { "lanes": ["code"], "fields": { "name": "required", "enabled": "required" } },
+    "patch_del": { "lanes": ["code"], "fields": { "name": "required" } },
+    "restart": { "lanes": ["code"] }
   }
 }

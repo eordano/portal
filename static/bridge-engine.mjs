@@ -51,8 +51,8 @@ import { LIMITS, cmdCap } from './bridge-tools.mjs';
 export const ASK_MS = 60 * 1000;
 export const MODES = ['ask', 'allow', 'deny'];
 export const GATED = new Set(['sh_run', 'tmux_list', 'tmux_read', 'tmux_run',
-                              'tmux_send', 'agent_run', 'claude_list',
-                              'claude_ask']);
+                              'tmux_wait', 'tmux_send', 'agent_run',
+                              'claude_list', 'claude_ask', 'codex_list', 'codex_ask']);
 
 export function clampTimeout(v, dflt) {
   const n = Number(v);
@@ -94,6 +94,33 @@ export function runProc(argv, timeoutS, stdin) {
       resolve({ out, code: code === null ? 124 : code, killed });
     });
   });
+}
+
+// The `pane` wrapper (bin/pane) is the operator's own way of driving panes,
+// and when it is on PATH the tmux tools go through it rather than re-typing
+// the same tmux incantations here: one implementation of the marker dance,
+// and the same failure text a human sees. tmux_send stays raw tmux -- a bare
+// key name like C-c is the one thing pane cannot express.
+export function findPane(env = process.env) {
+  for (const dir of String(env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const p = path.join(dir, 'pane');
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      if (fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return '';
+}
+
+export function paneLines(v, dflt = 40) {
+  return Math.min(Math.max(1, Math.floor(Number(v)) || dflt), 200);
+}
+
+export function paneMarker(m) {
+  if (typeof m !== 'string' || !m) throw new Error('marker must be a non-empty string');
+  try { new RegExp(m); } catch (e) { throw new Error(`marker is not a valid pattern: ${e.message}`); }
+  return m;
 }
 
 export function paneId(p) {
@@ -223,12 +250,12 @@ export const CLAUDE_SCROLLED =
 // column 0, and nothing the model prints starts that way, so the echo is the
 // one anchor worth trusting. Matching the prefix and not just the text matters:
 // a short prompt ('continue') also occurs inside the answer.
-function echoIndex(lines, prompt) {
+function echoIndex(lines, prompt, marker = '\u276f') {
   const want = String(prompt || '').split('\n')[0].trim();
   if (!want) return -1;
   for (let i = lines.length - 1; i >= 0; i--) {
     const l = lines[i].trimStart();
-    if (!l.startsWith('\u276f')) continue;
+    if (!l.startsWith(marker)) continue;
     if (l.slice(1).trimStart().startsWith(want.slice(0, 200))) return i;
   }
   return -1;
@@ -239,10 +266,10 @@ function echoIndex(lines, prompt) {
 // findable (Claude Code collapses a long paste to a placeholder), and that
 // fallback is only trusted when it leaves something behind -- anchoring on a
 // line that is now the last one on screen would silently return nothing.
-export function claudeReply(before, after, prompt) {
-  const a = claudeTranscript(after);
+export function claudeReply(before, after, prompt, transcript = claudeTranscript, marker = '\u276f') {
+  const a = transcript(after);
   let start = 0;
-  const echo = echoIndex(a, prompt);
+  const echo = echoIndex(a, prompt, marker);
   if (echo >= 0) {
     start = echo + 1;
     // A multi-line prompt echoes its remaining lines under the first; they are
@@ -252,7 +279,7 @@ export function claudeReply(before, after, prompt) {
       if (want && (a[start] || '').trim() === want) start++;
     }
   } else {
-    const b = claudeTranscript(before).filter((l) => l.trim());
+    const b = transcript(before).filter((l) => l.trim());
     // An unchanged screen means the turn left no trace: say so rather than
     // hand back the previous answer as if it were this one.
     if (b.length && a.filter((l) => l.trim()).join('\n') === b.join('\n')) {
@@ -280,6 +307,69 @@ export function claudeListing(found) {
     .join('\n');
 }
 
+
+// Codex's composer uses › and a model/context footer. Require both: command
+// names alone miss ssh/bwrap sessions and transcript text alone is ambiguous.
+// Braille particles are decoration in the fleet TUI, never input text.
+function codexLines(text) {
+  return realLines(String(text).replace(/[\u2800-\u28ff]/g, ''));
+}
+function codexBox(lines) {
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 8); i--) {
+    if (/^\s*›(?!\s*\d+\.)/.test(lines[i])
+        && /(?:\bgpt-[\w.-]+\b|\b\d+% context left\b|\? for shortcuts)/.test(lines.slice(i + 1).join('\n'))) return i;
+  }
+  return -1;
+}
+const CODEX_PLACEHOLDER = /^(?:Ask Codex to do anything|Explain this codebase|Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|Improve documentation in @filename|Summarize recent commits|Run \/review on my current changes)$/;
+export function codexState(text) {
+  const lines = codexLines(text), tail = lines.slice(-16).join('\n');
+  if (/^\s*›\s*\d+\./m.test(tail) && /(?:esc to cancel|enter to (?:confirm|select)|press enter)/i.test(tail)) return 'prompt';
+  const box = codexBox(lines);
+  if (box < 0) return null;
+  if (/esc to interrupt/i.test(tail)) return 'busy';
+  const footer = lines.findIndex((line, i) => i > box && /(?:\bgpt-[\w.-]+\b|\b\d+% context left\b|\? for shortcuts)/.test(line));
+  if (lines.slice(box + 1, footer).some(line => line.trim())) return 'prompt';
+  const input = lines[box].replace(/^\s*›\s*/, '').trim();
+  // A blank or recognized placeholder is safe to paste into; anything else
+  // belongs to the human, including slash-command menus and pasted drafts.
+  return (!input || CODEX_PLACEHOLDER.test(input)) ? 'idle' : 'prompt';
+}
+export function codexTranscript(text) {
+  const lines = codexLines(text), box = codexBox(lines);
+  return box < 0 ? lines : lines.slice(0, box);
+}
+export function codexReply(before, after, prompt) {
+  const lines = codexTranscript(after);
+  const want = String(prompt || '').replace(/\s+/g, ' ').trim();
+  // A terminal wraps long prompts without preserving their source newlines.
+  // Consume the echoed question across visual lines before returning a reply.
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!/^\s*›/.test(lines[i])) continue;
+    const first = lines[i].replace(/^\s*›\s*/, '').trim();
+    if (!first || !want.startsWith(first)) continue;
+    let rest = want.slice(first.length).trimStart(), end = i + 1;
+    while (rest && end < lines.length) {
+      const part = lines[end].trim();
+      if (!part || !rest.startsWith(part)) break;
+      rest = rest.slice(part.length).trimStart();
+      end++;
+    }
+    if (!rest) return lines.slice(end).filter(line => line.trim()).join('\n') || CLAUDE_SCROLLED;
+  }
+  return claudeReply(before, after, prompt, codexTranscript, '›');
+}
+export function codexPanes(rows) {
+  return (rows || []).flatMap(r => {
+    const state = codexState(r.text);
+    return state ? [{pane:r.id, state, cwd:r.cwd || '', cmd:r.cmd || ''}] : [];
+  });
+}
+export function codexListing(found) {
+  return found.length ? claudeListing(found) : '(no recognized Codex pane on this host)';
+}
+const codexAsks = new Set();
+
 export function buildAgents(raw) {
   const agents = {};
   for (const [name, spec] of Object.entries(raw || {})) {
@@ -303,23 +393,30 @@ export function patternKey(name, input) {
     case 'tmux_run': return String(input.cmd || '');
     case 'tmux_send': return String(input.keys || '');
     case 'tmux_read': return String(input.pane || '');
+    case 'tmux_wait': return String(input.pane || '');
     case 'agent_run': return String(input.agent || '');
     // Which session is being driven is the sensitive axis, not the wording of
     // the prompt, so 'always allow' pins a pane the way tmux_read does.
+    case 'codex_ask':
     case 'claude_ask': return String(input.pane || '');
     case 'tmux_list': return '';
+    case 'codex_list':
     case 'claude_list': return '';
     default: return String(input.path || input.pattern || '');
   }
 }
 
 export function describe(name, input) {
+  if (name.startsWith('mcp_')) return `${name} ${JSON.stringify(input || {}).slice(0, 160)}`;
   switch (name) {
     case 'sh_run': return `shell: ${input.cmd}`;
     case 'tmux_run': return `pane ${input.pane} -- ${input.cmd}`;
     case 'tmux_send': return `pane ${input.pane} keys: ${input.keys}`;
     case 'tmux_read': return `pane ${input.pane}`;
+    case 'tmux_wait': return `pane ${input.pane} wait for /${input.marker}/`;
     case 'tmux_list': return 'list panes';
+    case 'codex_list': return 'list Codex panes';
+    case 'codex_ask': return `codex in ${input.pane}: ${String(input.prompt || '').slice(0, 60)}`;
     case 'claude_list': return 'list Claude Code panes';
     case 'claude_ask':
       return `claude in ${input.pane}: ${String(input.prompt || '').slice(0, 60)}`;
@@ -329,7 +426,47 @@ export function describe(name, input) {
   }
 }
 
-export function makeExecTools({ shell, tmux, agents, claude }) {
+async function paneCall(bin, args, timeoutS) {
+  const r = await runProc([bin, ...args], timeoutS);
+  const body = cmdCap(r.out).trimEnd() + (r.killed ? '\n(killed on timeout)' : '');
+  if (r.code !== 0) throw new Error(body || `pane ${args[0]} failed (exit ${r.code})`);
+  return body;
+}
+
+function paneTools(bin) {
+  return {
+    tmux_list: {
+      async run() {
+        return (await paneCall(bin, ['ls'], 10)) || '(no panes)';
+      },
+    },
+    tmux_read: {
+      async run({ pane, lines }) {
+        const t = paneId(pane);
+        return (await paneCall(bin, ['read', t, String(paneLines(lines))], 10))
+          || '(pane is empty)';
+      },
+    },
+    tmux_run: {
+      async run({ pane, cmd, timeout_s }) {
+        const t = paneId(pane);
+        if (typeof cmd !== 'string' || !cmd.trim()) throw new Error('cmd must be a non-empty string');
+        const to = clampTimeout(timeout_s, 300);
+        return paneCall(bin, ['run', t, cmd, String(to), '40'], to + 15);
+      },
+    },
+    tmux_wait: {
+      async run({ pane, marker, timeout_s, lines }) {
+        const t = paneId(pane);
+        const m = paneMarker(marker);
+        const to = clampTimeout(timeout_s, 300);
+        return paneCall(bin, ['wait', t, m, String(to), String(paneLines(lines, 20))], to + 15);
+      },
+    },
+  };
+}
+
+export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
   const tools = {};
   if (shell) {
     tools.sh_run = {
@@ -343,7 +480,8 @@ export function makeExecTools({ shell, tmux, agents, claude }) {
       },
     };
   }
-  if (tmux) {
+  if (tmux && pane) Object.assign(tools, paneTools(pane));
+  if (tmux && !pane) {
     tools.tmux_list = {
       async run() {
         const r = await runProc(['tmux', 'list-panes', '-a', '-F',
@@ -357,8 +495,7 @@ export function makeExecTools({ shell, tmux, agents, claude }) {
         const t = paneId(pane);
         const r = await runProc(['tmux', 'capture-pane', '-p', '-t', t], 10);
         if (r.code !== 0) throw new Error(r.out.trim() || `no such pane: ${pane}`);
-        const n = Math.min(Math.max(1, Math.floor(Number(lines)) || 40), 200);
-        return paneTail(r.out, null, n) || '(pane is empty)';
+        return paneTail(r.out, null, paneLines(lines)) || '(pane is empty)';
       },
     };
     tools.tmux_run = {
@@ -386,6 +523,25 @@ export function makeExecTools({ shell, tmux, agents, claude }) {
         }
       },
     };
+    tools.tmux_wait = {
+      async run({ pane, marker, timeout_s, lines }) {
+        const t = paneId(pane);
+        const re = new RegExp(paneMarker(marker));
+        const n = paneLines(lines, 20);
+        const deadline = Date.now() + clampTimeout(timeout_s, 300) * 1000;
+        for (;;) {
+          const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', t], 10);
+          if (cap.code !== 0) throw new Error(cap.out.trim() || `no such pane: ${pane}`);
+          if (re.test(cap.out)) return paneTail(cap.out, null, n) || '(pane is empty)';
+          if (Date.now() > deadline) {
+            throw new Error(`TIMEOUT after waiting for /${marker}/ in ${pane}\n${paneTail(cap.out, null, n)}`);
+          }
+          await new Promise((wake) => setTimeout(wake, 1000));
+        }
+      },
+    };
+  }
+  if (tmux) {
     tools.tmux_send = {
       async run({ pane, keys }) {
         const t = paneId(pane);
@@ -488,6 +644,109 @@ export function makeExecTools({ shell, tmux, agents, claude }) {
             + ' tmux_read; the prompt may have been taken as a slash command)';
         }
         return reply;
+      },
+    };
+  }
+  if (codex) {
+    tools.codex_list = {
+      async run() {
+        const r = await runProc(['tmux', 'list-panes', '-a', '-F',
+          '#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_current_path}'], 10);
+        if (r.code !== 0) throw new Error(r.out.trim() || 'tmux list-panes failed');
+        // Every pane is captured and classified by what is on its screen: the
+        // process name is useless here, since a session reached over ssh shows
+        // as 'ssh' and a sandboxed one as 'bwrap'.
+        const all = r.out.trim().split('\n').filter((l) => l);
+        const rows = [];
+        for (const line of all.slice(0, CLAUDE_MAX_PANES)) {
+          const [id, cmd, cwd] = line.split('\t');
+          if (!id) continue;
+          const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', id], 10);
+          rows.push({ id, cmd, cwd, text: cap.code === 0 ? cap.out : '' });
+        }
+        const listing = codexListing(codexPanes(rows));
+        return all.length > CLAUDE_MAX_PANES
+          ? `${listing}\n(only the first ${CLAUDE_MAX_PANES} of ${all.length} panes`
+            + ' were examined)'
+          : listing;
+      },
+    };
+    tools.codex_ask = {
+      async run({ pane, prompt, timeout_s }) {
+        const t = paneId(pane);
+        if (typeof prompt !== 'string' || !prompt.trim()) {
+          throw new Error('prompt must be a non-empty string');
+        }
+        if (codexAsks.has(t)) throw new Error(`${pane} already has a Codex request in flight`);
+        codexAsks.add(t);
+        try {
+          const before = await claudeCapture(t, pane);
+          const state = codexState(before);
+          if (state === null) {
+            throw new Error(`${pane} is not running Codex (no input box on`
+              + ' its screen); codex_list shows the panes that are');
+          }
+          if (state === 'busy') {
+            throw new Error(`${pane} is mid-turn; wait for codex_list to show it`
+              + ' idle before asking');
+          }
+          if (state === 'prompt') {
+            throw new Error(`${pane} has a draft or is blocked on its own permission dialog;`
+              + ' clear it in the terminal first');
+          }
+          // Bracketed paste, not send-keys: typed text submits at the first
+          // newline, so a multi-line prompt would arrive as several truncated
+          // turns. paste-buffer -p hands the TUI the whole prompt as one input,
+          // and the Enter that submits it is a separate key.
+          const buf = `portal-${process.pid}-${++claudeSeq}`;
+          const load = await runProc(['tmux', 'load-buffer', '-b', buf, '-'], 10, prompt);
+          if (load.code !== 0) throw new Error(load.out.trim() || 'tmux load-buffer failed');
+          const paste = await runProc(['tmux', 'paste-buffer', '-p', '-d', '-b', buf, '-t', t], 10);
+          if (paste.code !== 0) throw new Error(paste.out.trim() || `no such pane: ${pane}`);
+          await sleep(CLAUDE_PASTE_MS);
+          const enter = await runProc(['tmux', 'send-keys', '-t', t, 'Enter'], 10);
+          if (enter.code !== 0) throw new Error(enter.out.trim() || `no such pane: ${pane}`);
+
+          const deadline = Date.now() + clampTimeout(timeout_s, 300) * 1000;
+          const startBy = Date.now() + CLAUDE_START_MS;
+          let seen = before, busy = false, calm = 0;
+          for (;;) {
+            await sleep(CLAUDE_POLL_MS);
+            const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', t], 10);
+            if (cap.code !== 0) throw new Error(cap.out.trim() || `${pane} disappeared`);
+            seen = cap.out;
+            const st = codexState(seen);
+            if (st === 'prompt') {
+              return `${codexReply(before, seen, prompt)}\n(${pane} is waiting on a`
+                + ' dialog or has input pending -- inspect it in the terminal)' ;
+            }
+            // A turn stays busy from submit to answer, so a few quiet polls in
+            // a row mean it is over. A screen that parses as neither (a redraw, a
+            // pager) is not a finished turn and resets that count -- timing out
+            // with the tail beats calling a half-drawn screen the answer. Before
+            // any turn has started the grace window is what ends the wait: a
+            // prompt the TUI swallowed never goes busy at all.
+            if (st === 'busy') { busy = true; calm = 0; }
+            else if (st === 'idle' && busy) { if (++calm >= CLAUDE_CALM) break; }
+            else if (!busy && Date.now() > startBy) {
+              if (st === 'idle' && codexReply(before, seen, prompt) !== CLAUDE_SCROLLED) break;
+              throw new Error(`${pane} did not show a completed Codex turn; inspect the terminal`);
+            }
+            else calm = 0;
+            if (Date.now() > deadline) {
+              throw new Error(`TIMEOUT waiting for ${pane} to answer; it is still`
+                + ` working\n${codexReply(before, seen, prompt)}`);
+            }
+          }
+          const reply = codexReply(before, seen, prompt);
+          // No turn ran and nothing new is on screen: the text most likely landed
+          // somewhere other than a fresh prompt (a slash-command menu, a dialog).
+          if (!busy && reply === CLAUDE_SCROLLED) {
+            return `${reply}\n(${pane} never showed a turn running -- check it with`
+              + ' tmux_read; the prompt may have been taken as a slash command)';
+          }
+          return reply;
+        } finally { codexAsks.delete(t); }
       },
     };
   }

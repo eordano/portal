@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FRAMES = json.loads((ROOT / 'wire' / 'frames.json').read_text())
-LANES = {'chat', 'audio', 'tools', 'bridge', 'admin', 'session', 'ocr'}
+LANES = {'chat', 'audio', 'tools', 'bridge', 'admin', 'session', 'ocr', 'code'}
 
 
 def is_get_t(node):

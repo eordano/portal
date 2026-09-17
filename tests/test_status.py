@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import fakes
-from fakes import FakeHTTPS, PortalServer, drain_for, open_chat, recv_json
+from fakes import PortalServer, drain_for, open_chat, recv_json
 
 import server
 
@@ -116,25 +116,30 @@ class PresetDefaultsTest(unittest.IsolatedAsyncioTestCase):
                 doc = await self.get_defaults(portal)
         self.assertEqual(doc['presets'], [])
 
+    async def test_the_page_id_rides_the_defaults_and_the_bridge_frame(self):
+        # A tab loaded before a deploy holds the old id in its defaults
+        # script; the bridge frame that opens every connect carries the
+        # running server's. The client reloads when they disagree, so the
+        # two must actually match on a healthy server.
+        async with PortalServer() as portal:
+            doc = await self.get_defaults(portal)
+            ws = await portal.connect('realtime', 'pg1')
+            frame = await recv_json(ws)
+            await ws.close()
+        self.assertEqual(frame['t'], 'bridge')
+        self.assertEqual(frame['page'], doc['page'])
+        self.assertEqual(doc['page'], server.PAGE_ID)
 
-class StatusCase(unittest.IsolatedAsyncioTestCase):
+
+class StatusCase(fakes.AgentCase):
+    ENV = dict(AGENT_KEY=SECRET,
+               SPEACHES_URL='https://audio.test/v1/realtime?intent=x',
+               SPEACHES_WS='wss://audio.test',
+               FETCH_PROXY='http://127.0.0.1:9', META_ON=True, TRAJECTORY=None)
+
     async def asyncSetUp(self):
-        fakes.reset_rooms()
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.env = mock.patch.multiple(
-            server, AGENT_API='openai', AGENT_HOST='llm.test', AGENT_MODEL='m',
-            AGENT_KEY=SECRET, AGENT_STREAM=True,
-            SPEACHES_URL='https://audio.test/v1/realtime?intent=x',
-            SPEACHES_WS='wss://audio.test',
-            FETCH_PROXY='http://127.0.0.1:9', META_ON=True, TRAJECTORY=None)
-        self.env.start()
-        self.addCleanup(self.env.stop)
-        server._VOICES_CACHE[:] = [0.0, []]
-        self.addCleanup(lambda: server._VOICES_CACHE.__setitem__(
-            slice(None), [0.0, []]))
+        await super().asyncSetUp()
+        fakes.reset_voices(self)
 
     async def ask_status(self, ws):
         """(raw frame, parsed) so a test can byte-scan what actually left."""

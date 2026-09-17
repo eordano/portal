@@ -15,6 +15,19 @@
     --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
   }
   *{ box-sizing:border-box; margin:0; padding:0; }
+  /* Scrollbars in the app's own palette: standard properties for Firefox,
+     Chromium 121+ and Safari 18.2+, -webkit rules for older Safari.
+     scrollbar-color inherits; scrollbar-width does not, hence the star. */
+  *{ scrollbar-width:thin; }
+  :root{ scrollbar-color:var(--line-strong) transparent; }
+  ::-webkit-scrollbar{ width:8px; height:8px; }
+  ::-webkit-scrollbar-track{ background:transparent; }
+  ::-webkit-scrollbar-thumb{
+    background:var(--line-strong); border-radius:999px;
+    border:2px solid transparent; background-clip:padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover{ background:var(--muted); background-clip:padding-box; }
+  ::-webkit-scrollbar-corner{ background:transparent; }
   html,body{ height:100%; }
   body{
     height:100dvh; overflow:hidden; background:var(--bg); color:var(--text);
@@ -80,7 +93,11 @@
   body[data-view="library"] #view-library{ display:block; overflow-y:auto; }
   body[data-view="read"]    #view-read{ display:flex; }
   body[data-view="review"]  #view-review{ display:flex; flex-direction:column; }
+  body[data-view="train"]   #view-train{ display:block; overflow-y:auto; }
   body[data-view="library"] .doc-only{ display:none !important; }
+  body[data-view="train"] .doc-only{ display:none !important; }
+  body[data-view="train"] .lib-only{ display:none !important; }
+  body[data-view="train"] .train-show{ display:inline !important; }
 
   #view-library{ padding:32px 40px; position:relative; }
   #lib-inner{ max-width:1140px; margin:0 auto; display:flex; flex-direction:column; gap:20px; }
@@ -248,6 +265,45 @@
   .redit .bottom{ display:flex; align-items:center; gap:10px; }
   .redit .hint{ font:600 10px var(--mono); color:var(--muted); }
 
+  #view-train{ padding:32px 40px; }
+  #train-inner{ max-width:860px; margin:0 auto; display:flex; flex-direction:column; gap:22px; }
+  #train-inner h1{ font-size:20px; font-weight:700; margin:0; }
+  .tr-sec{ display:flex; flex-direction:column; gap:10px; }
+  .tr-h{ font:600 10px var(--mono); letter-spacing:0.1em; color:var(--muted); }
+  .tr-card{
+    background:var(--card); border:1px solid var(--line); border-radius:10px;
+    padding:12px 14px; display:flex; align-items:center; gap:12px;
+  }
+  .tr-card .grow{ flex:1; min-width:0; }
+  .tr-card .name{ font:600 13px var(--mono); }
+  .tr-card .meta{ font-size:11.5px; color:var(--muted); margin-top:2px; }
+  .tr-card .meta b{ color:var(--text); font-weight:600; }
+  .tr-empty{ font-size:12.5px; color:var(--muted); padding:2px; }
+  #tr-models{ display:flex; flex-wrap:wrap; gap:8px; }
+  #tr-pages{ display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; }
+  .tr-page{
+    background:var(--card); border:1px solid var(--line); border-radius:8px;
+    padding:8px; display:flex; align-items:center; gap:9px; cursor:pointer; user-select:none;
+  }
+  .tr-page.on{ border-color:var(--ruby-line); background:var(--ruby-dim); }
+  .tr-page .thumb{
+    width:34px; height:44px; border-radius:4px; flex:none;
+    background-size:cover; background-position:top center; background-color:#0b0b0e;
+  }
+  .tr-page .nm{ font:600 11px var(--mono); }
+  .tr-page .ct{ font-size:10.5px; color:var(--muted); margin-top:2px; }
+  .tr-page .tick{ margin-left:auto; font-size:12px; color:var(--muted); }
+  .tr-page.on .tick{ color:var(--ruby-soft); }
+  #tr-new-row{ display:flex; align-items:center; gap:14px; }
+  #tr-summary{ font-size:12.5px; color:var(--muted); }
+  .tr-stage{
+    font:600 10px var(--mono); letter-spacing:0.06em; padding:3px 8px;
+    border-radius:20px; border:1px solid var(--line); color:var(--muted);
+  }
+  .tr-stage.live{ border-color:var(--ruby-line); color:var(--ruby-soft); animation:tr-pulse 1.2s infinite; }
+  .tr-stage.err{ border-color:rgba(255,90,90,0.6); color:#ff8080; }
+  .tr-stage.ok{ border-color:rgba(48,205,0,0.5); color:var(--green); }
+  @keyframes tr-pulse{ 50%{ opacity:0.45; } }
   #drawer-bar{
     flex:none; border-top:1px solid var(--line); display:none;
   }
@@ -291,9 +347,10 @@
 <div id="app">
   <div id="hdr">
     <span class="brand">Portal</span>
-    <span class="back doc-only" id="go-library">‹ All documents</span>
+    <span class="back doc-only train-show" id="go-library">‹ All documents</span>
     <span class="crumb doc-only" id="doc-crumb">/ page</span>
     <span class="crumb lib-only" id="lib-crumb">/ documents</span>
+    <span class="crumb train-show" id="train-crumb" style="display:none">/ training</span>
     <div id="tabs" class="doc-only">
       <span id="tab-read" class="on">Read</span>
       <span id="tab-review">Review</span>
@@ -301,6 +358,7 @@
     <span class="chip ruby doc-only" id="editable-badge" title="corrections post to the portal's feedback store">EDITABLE</span>
     <div class="spacer"></div>
     <span id="saved-counter" class="doc-only"></span>
+    <button class="btn lib-only" id="train-open">Training</button>
     <button class="btn primary lib-only" id="upload-btn">Upload</button>
   </div>
 
@@ -313,6 +371,32 @@
         <span class="big">Read a page</span>
         <span class="hint">Drop an image here, or click to pick one.<br>
           The text is read out where it sits on the page, and every region is editable.</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="view-train" class="view">
+    <div id="train-inner">
+      <h1>Adapter Training</h1>
+      <div class="tr-sec">
+        <div class="tr-h">MODELS</div>
+        <div id="tr-models"></div>
+      </div>
+      <div class="tr-sec">
+        <div class="tr-h">ADAPTERS</div>
+        <div id="tr-adapters"></div>
+      </div>
+      <div class="tr-sec">
+        <div class="tr-h">NEW TRAINING RUN</div>
+        <div id="tr-pages"></div>
+        <div id="tr-new-row">
+          <span id="tr-summary"></span>
+          <button class="btn primary" id="tr-train-btn">Train</button>
+        </div>
+      </div>
+      <div class="tr-sec">
+        <div class="tr-h">RUNS</div>
+        <div id="tr-runs"></div>
       </div>
     </div>
   </div>
@@ -383,8 +467,21 @@
 
 <script type="module">
 import { createDictation } from './portal-dictation.js';
+import { createHistory } from './ocr-history.js';
+
+// Browser-local history: uploaded pages, their regions and in-progress drafts
+// survive reload even before a correction reaches the server store (and when
+// the store is absent entirely). Page bytes in OPFS or IndexedDB; metadata in
+// localStorage. Everything degrades to a no-op if storage is unavailable.
+const H = createHistory();
 
 const $ = id => document.getElementById(id);
+const mkEl = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls !== undefined) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
 const CHUNK = 1024 * 1024;
 const ACCEPTED = ['image/png', 'image/jpeg', 'image/webp'];
 
@@ -398,7 +495,25 @@ const S = {
   drafts: {}, activeId: null, hoverId: null,
   saving: false, drawerOpen: false, running: false, editorHome: 'read',
   pendingCorrect: [],
+  train: { status: null, sel: null, timer: null, note: '' },
+  localDocs: [], _pendingPage: null, _localThumbs: {},
 };
+
+let _localSaveTimer = null;
+function saveLocalMeta() {
+  if (!S.sha) return;
+  H.saveMeta(S.sha, {
+    mediaType: (S._pendingPage && S._pendingPage.type) || (H.get(S.sha) || {}).mediaType || 'image/png',
+    W: S.W, H: S.H,
+    regions: S.regions.map(rg => ({ id: rg.id, bbox: rg.bbox, category: rg.category, model: rg.model })),
+    texts: S.texts, sources: S.sources, status: S.status, drafts: S.drafts,
+    complete: !S.running,
+  });
+}
+function scheduleLocalSave() {
+  clearTimeout(_localSaveTimer);
+  _localSaveTimer = setTimeout(saveLocalMeta, 500);
+}
 
 let ws = null;
 function withSocket(fn) {
@@ -435,8 +550,7 @@ function fail(msg) {
   setPhase(msg);
 }
 
-// ---- library --------------------------------------------------------------
-
+// ---- library
 async function loadLibrary() {
   try {
     const r = await fetch('/ocr-feedback/index');
@@ -444,8 +558,42 @@ async function loadLibrary() {
     S.docs = idx.docs || [];
     S.store = idx.store !== false;
   } catch (_) { S.docs = []; }
+  await H.ready;
+  const server = new Set(S.docs.map(d => d.sha));
+  S.localDocs = H.list().filter(e => e && e.sha && !server.has(e.sha));
   renderLibrary();
   renderHeader();
+}
+
+function localThumb(sha, el) {
+  if (S._localThumbs[sha]) { el.style.backgroundImage = `url('${S._localThumbs[sha]}')`; return; }
+  H.loadPage(sha).then(blob => {
+    if (!blob) return;
+    S._localThumbs[sha] = URL.createObjectURL(blob);
+    el.style.backgroundImage = `url('${S._localThumbs[sha]}')`;
+  }).catch(() => {});
+}
+
+async function openLocalDoc(sha) {
+  const meta = H.get(sha);
+  if (!meta) return;
+  resetDoc();
+  S.sha = sha;
+  S.W = meta.W || 0; S.H = meta.H || 0;
+  S.regions = (meta.regions || []).map(rg => ({
+    id: rg.id, bbox: rg.bbox, category: rg.category, model: rg.model || '',
+  }));
+  S.texts = Object.assign({}, meta.texts);
+  S.sources = Object.assign({}, meta.sources);
+  S.status = Object.assign({}, meta.status);
+  S.drafts = Object.assign({}, meta.drafts);
+  const blob = await H.loadPage(sha).catch(() => null);
+  S.imgUrl = blob ? URL.createObjectURL(blob) : `/ocr-feedback/page/${sha}`;
+  // attach binds the server session when the store also has this page (so
+  // saves flow); for a browser-only page the attach fails quietly and edits
+  // keep landing in local drafts until the page is re-run.
+  withSocket(sock => sock.send(JSON.stringify({ t: 'attach', sha })));
+  enterDoc();
 }
 
 function renderLibrary() {
@@ -485,7 +633,35 @@ function renderLibrary() {
     card.addEventListener('click', () => openDoc(d.sha));
     grid.append(card);
   }
-  $('lib-empty').style.display = S.docs.length ? 'none' : 'flex';
+  for (const e of S.localDocs) {
+    const card = document.createElement('div');
+    card.className = 'doc-card' + (e.sha === S.sha ? ' live' : '');
+    const thumb = document.createElement('div');
+    thumb.className = 'doc-thumb';
+    localThumb(e.sha, thumb);
+    const body = document.createElement('div');
+    body.className = 'doc-body';
+    const row = document.createElement('div');
+    row.className = 'doc-row';
+    const name = document.createElement('span');
+    name.className = 'doc-name';
+    name.textContent = e.sha.slice(0, 8) + '…';
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.title = 'kept in this browser only — corrections have not reached the server store yet';
+    chip.textContent = 'LOCAL';
+    row.append(name, chip);
+    const meta = document.createElement('span');
+    meta.className = 'doc-meta';
+    const n = (e.regions || []).length;
+    const drafted = Object.keys(e.drafts || {}).length;
+    meta.textContent = `${n} regions` + (drafted ? ` · ${drafted} draft${drafted === 1 ? '' : 's'}` : '');
+    body.append(row, meta);
+    card.append(thumb, body);
+    card.addEventListener('click', () => openLocalDoc(e.sha));
+    grid.append(card);
+  }
+  $('lib-empty').style.display = (S.docs.length || S.localDocs.length) ? 'none' : 'flex';
 }
 
 async function openDoc(sha) {
@@ -516,8 +692,7 @@ async function openDoc(sha) {
   enterDoc();
 }
 
-// ---- new page run ---------------------------------------------------------
-
+// ---- new page run
 function submit(file) {
   if (S.running) return;
   if (!ACCEPTED.includes(file.type)) return;
@@ -527,6 +702,7 @@ function submit(file) {
   document.body.classList.add('busy');
   setPhase('uploading…');
   file.arrayBuffer().then(buf => {
+    S._pendingPage = { bytes: buf, type: file.type };
     withSocket(sock => {
       sock.send(JSON.stringify({ t: 'begin', media_type: file.type }));
       for (let off = 0; off < buf.byteLength; off += CHUNK)
@@ -562,6 +738,11 @@ function handle(msg) {
     S.running = false;
     document.body.classList.remove('busy');
     if (msg.page_sha) S.sha = msg.page_sha;
+    if (S.sha && S._pendingPage) {
+      const pend = S._pendingPage;
+      H.savePage(S.sha, pend.type, pend.bytes).catch(() => {});
+    }
+    saveLocalMeta();
     renderAll();
   } else if (msg.t === 'ocr_attach_ok') {
     /* session bound; corrections may flow */
@@ -574,17 +755,164 @@ function handle(msg) {
       S.sources[pend.id] = pend.source;
       S.records.push(pend.record);
       delete S.drafts[pend.id];
+      scheduleLocalSave();
       renderAll(); renderEditor();
     }
+  } else if (msg.t === 'ocr_train' || msg.t === 'ocr_train_ok') {
+    if (msg.run !== undefined && S.train.status) S.train.status.run = msg.run;
+    S.train.note = '';
+    renderTrain();
+    if (msg.run && (msg.run.stage === 'done' || msg.run.stage === 'error')) loadTrainStatus();
+  } else if (msg.t === 'ocr_adapter') {
+    if (S.train.status) S.train.status.loaded = msg.loaded;
+    S.train.note = '';
+    loadTrainStatus();
   } else if (msg.t === 'ocr_err') {
+    if (S.view === 'train') { S.train.note = msg.e || 'training failed'; renderTrain(); return; }
     const pend = S.pendingCorrect.shift();
     if (pend) { S.saving = false; renderEditor(); fail(msg.e || 'save failed'); return; }
     fail(msg.e || 'the reader failed');
   }
 }
 
-// ---- doc state ------------------------------------------------------------
+// ---- training
+async function loadTrainStatus() {
+  try {
+    const r = await fetch('/ocr-train/status');
+    S.train.status = await r.json();
+  } catch (_) { S.train.status = null; }
+  if (S.train.sel === null) {
+    S.train.sel = new Set(S.docs.filter(d => d.corrected > 0).map(d => d.sha));
+  }
+  renderTrain();
+}
 
+function trainRow(parent, cls) {
+  const el = mkEl('div', cls);
+  parent.append(el);
+  return el;
+}
+
+function stageChip(stage) {
+  const el = document.createElement('span');
+  const live = ['starting', 'convert', 'dump', 'train'].includes(stage);
+  el.className = 'tr-stage ' + (stage === 'done' ? 'ok' : stage === 'error' ? 'err' : live ? 'live' : '');
+  el.textContent = (stage || '').toUpperCase();
+  return el;
+}
+
+function renderTrain() {
+  if (S.view !== 'train') return;
+  const st = S.train.status;
+  const models = $('tr-models');
+  models.textContent = '';
+  if (!st) { models.innerHTML = '<div class="tr-empty">status unavailable</div>'; return; }
+  const ids = [];
+  if (st.base) ids.push(st.base + ' (train base)');
+  for (const id of st.models || []) ids.push(id);
+  if (!ids.length) models.innerHTML = '<div class="tr-empty">no models reported</div>';
+  for (const id of ids) {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.textContent = id;
+    models.append(chip);
+  }
+
+  const ad = $('tr-adapters');
+  ad.textContent = '';
+  const adapters = st.adapters || [];
+  if (!adapters.length) ad.innerHTML = '<div class="tr-empty">none yet — corrections become one below</div>';
+  for (const a of adapters) {
+    const card = trainRow(ad, 'tr-card');
+    const grow = trainRow(card, 'grow');
+    const nm = trainRow(grow, 'name');
+    nm.textContent = a.name;
+    const meta = trainRow(grow, 'meta');
+    const bits = [];
+    if (a.rows_train != null) bits.push(`${a.rows_train} train / ${a.rows_eval || 0} val rows`);
+    if (a.eval_ce_base != null && a.eval_ce_adapter != null) {
+      bits.push(`val CE ${a.eval_ce_base.toFixed(4)} → ${a.eval_ce_adapter.toFixed(4)}`);
+    }
+    if (a.loss_first != null && a.loss_last != null) {
+      bits.push(`loss ${a.loss_first.toFixed(3)} → ${a.loss_last.toFixed(4)}`);
+    }
+    meta.innerHTML = bits.map(b => `<b>${b}</b>`).join(' · ') || 'no run record';
+    if (a.loaded) {
+      const chip = document.createElement('span');
+      chip.className = 'chip green';
+      chip.textContent = 'LOADED';
+      card.append(chip);
+    }
+    const btn = document.createElement('button');
+    btn.className = 'btn' + (a.loaded ? '' : ' primary');
+    btn.textContent = a.loaded ? 'Unload' : 'Load';
+    btn.disabled = !a.ready;
+    btn.addEventListener('click', () => withSocket(ws => ws.send(JSON.stringify(
+      a.loaded ? { t: 'adapter', op: 'unload' }
+               : { t: 'adapter', op: 'load', name: a.name }))));
+    card.append(btn);
+  }
+
+  const pages = $('tr-pages');
+  pages.textContent = '';
+  const candidates = S.docs.filter(d => d.corrected > 0);
+  if (!candidates.length) pages.innerHTML = '<div class="tr-empty">no corrected pages yet — open a document and fix a few regions first</div>';
+  for (const d of candidates) {
+    const on = S.train.sel.has(d.sha);
+    const card = trainRow(pages, 'tr-page' + (on ? ' on' : ''));
+    const thumb = trainRow(card, 'thumb');
+    thumb.style.backgroundImage = `url('/ocr-feedback/page/${d.sha}')`;
+    const grow = trainRow(card, 'grow');
+    trainRow(grow, 'nm').textContent = d.sha.slice(0, 8) + '…';
+    trainRow(grow, 'ct').textContent = `${d.corrected} corrections`;
+    trainRow(card, 'tick').textContent = on ? '✓' : '○';
+    card.addEventListener('click', () => {
+      if (on) S.train.sel.delete(d.sha); else S.train.sel.add(d.sha);
+      renderTrain();
+    });
+  }
+
+  const nSel = S.train.sel.size;
+  const nRows = candidates.filter(d => S.train.sel.has(d.sha))
+    .reduce((n, d) => n + d.corrected, 0);
+  const active = st.run && !['done', 'error'].includes(st.run.stage);
+  $('tr-summary').textContent = st.available
+    ? `${nSel} page${nSel === 1 ? '' : 's'} selected · ${nRows} corrections · ~10% held out for validation`
+    : `training unavailable: set ${(st.missing || []).join(', ')}`;
+  const btn = $('tr-train-btn');
+  btn.disabled = !st.available || !nSel || !!active;
+  btn.classList.toggle('busy', !!active);
+  btn.textContent = active ? 'Training…' : 'Train';
+
+  const runs = $('tr-runs');
+  runs.textContent = '';
+  if (S.train.note) {
+    const err = trainRow(runs, 'tr-empty');
+    err.style.color = '#ff8080';
+    err.textContent = S.train.note;
+  }
+  if (!st.run) {
+    if (!S.train.note) runs.innerHTML = '<div class="tr-empty">no runs yet</div>';
+    return;
+  }
+  const r = st.run;
+  const card = trainRow(runs, 'tr-card');
+  const grow = trainRow(card, 'grow');
+  trainRow(grow, 'name').textContent = r.name;
+  const meta = trainRow(grow, 'meta');
+  const bits = [`${(r.pages || []).length} pages`];
+  if (r.rows_train != null) bits.push(`${r.rows_train} train / ${r.rows_eval || 0} val rows`);
+  if (r.job_status) bits.push(`job ${r.job_status}`);
+  if (r.metrics) {
+    if (r.metrics.loss_first != null) bits.push(`loss ${r.metrics.loss_first.toFixed(3)} → ${(r.metrics.loss_last ?? 0).toFixed(4)}`);
+    if (r.metrics.eval_ce_base != null) bits.push(`val CE ${r.metrics.eval_ce_base.toFixed(4)} → ${(r.metrics.eval_ce_adapter ?? 0).toFixed(4)}`);
+  }
+  if (r.error) bits.push(r.error);
+  meta.textContent = bits.join(' · ');
+  card.append(stageChip(r.stage));
+}
+
+// ---- doc state
 function resetDoc() {
   if (S.imgUrl && S.imgUrl.startsWith('blob:')) URL.revokeObjectURL(S.imgUrl);
   Object.assign(S, {
@@ -611,7 +939,15 @@ function setView(v) {
   document.body.dataset.view = v;
   $('tab-read').classList.toggle('on', v === 'read');
   $('tab-review').classList.toggle('on', v === 'review');
+  $('train-crumb').style.display = v === 'train' ? 'inline' : 'none';
   if (v === 'library') { S.activeId = null; loadLibrary(); }
+  if (v === 'train') {
+    loadLibrary().then(loadTrainStatus);
+    if (!S.train.timer) S.train.timer = setInterval(loadTrainStatus, 2500);
+  } else if (S.train.timer) {
+    clearInterval(S.train.timer);
+    S.train.timer = null;
+  }
   renderAll(); renderEditor();
 }
 
@@ -640,8 +976,7 @@ function cropCss(rg, w) {
   return el;
 }
 
-// ---- read view ------------------------------------------------------------
-
+// ---- read view
 function renderRegions() {
   const frame = $('frame');
   frame.querySelectorAll('.region').forEach(n => n.remove());
@@ -702,9 +1037,7 @@ function renderPane() {
       + (S.activeId === rg.id ? ' active' : '');
     row.dataset.id = rg.id;
     if (S.status[rg.id] === 'saved') {
-      const t = document.createElement('span');
-      t.className = 'tick';
-      t.textContent = '✓';
+      const t = mkEl('span', 'tick', '✓');
       row.append(t);
     }
     const txt = document.createElement('span');
@@ -719,8 +1052,7 @@ function renderPane() {
   $('pane-meta').textContent = `${S.regions.length} regions`;
 }
 
-// ---- editor (shared by read + review) -------------------------------------
-
+// ---- editor (shared by read + review)
 let dict = null, dictBase = '';
 function dictationUrl() {
   let cfg = {};
@@ -735,7 +1067,7 @@ function startDictation(ta) {
   const url = dictationUrl();
   if (!url) { fail('no dictation URL configured — set one in /dictate'); return; }
   dictBase = ta.value ? ta.value.replace(/\s*$/, ' ') : '';
-  const put = v => { ta.value = v; if (S.activeId != null) S.drafts[S.activeId] = v; };
+  const put = v => { ta.value = v; if (S.activeId != null) { S.drafts[S.activeId] = v; scheduleLocalSave(); } };
   dict = createDictation({
     url,
     onPartial: t => { put(dictBase + t); },
@@ -793,7 +1125,7 @@ function wireEditor(root, rg) {
   const ta = root.querySelector('textarea');
   ta.value = S.drafts[rg.id] != null ? S.drafts[rg.id] : (S.texts[rg.id] != null ? S.texts[rg.id] : rg.model);
   ta.rows = Math.max(3, Math.ceil(ta.value.length / 60));
-  ta.oninput = () => { S.drafts[rg.id] = ta.value; };
+  ta.oninput = () => { S.drafts[rg.id] = ta.value; scheduleLocalSave(); };
   ta.onkeydown = e => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(rg.id); }
     else if (e.key === 'Escape') {
@@ -844,20 +1176,16 @@ function renderEditor() {
   wireEditor(ed, rg);
 }
 
-// ---- review view ----------------------------------------------------------
-
+// ---- review view
 function renderReview() {
   const list = $('review-list');
   list.textContent = '';
   for (const rg of S.regions) {
     if (S.activeId === rg.id && S.view === 'review') {
-      const ed = document.createElement('div');
-      ed.className = 'redit';
+      const ed = mkEl('div', 'redit');
       const left = document.createElement('div');
       left.className = 'left';
-      const rl = document.createElement('span');
-      rl.className = 'rlabel';
-      rl.textContent = 'REGION ' + String(rg.id).padStart(2, '0');
+      const rl = mkEl('span', 'rlabel', 'REGION ' + String(rg.id).padStart(2, '0'));
       left.append(rl);
       if (rg.bbox) {
         const crop = document.createElement('div');
@@ -866,9 +1194,7 @@ function renderReview() {
         crop.style.height = Math.min(160, parseInt(crop.style.height)) + 'px';
         left.append(crop);
       }
-      const bl = document.createElement('span');
-      bl.className = 'blabel';
-      bl.textContent = rg.bbox ? `bbox [${rg.bbox.join(', ')}]` : 'no bbox';
+      const bl = mkEl('span', 'blabel', rg.bbox ? `bbox [${rg.bbox.join(', ')}]` : 'no bbox');
       left.append(bl);
       const right = document.createElement('div');
       right.className = 'right';
@@ -893,8 +1219,7 @@ function renderReview() {
       wireEditor(ed, rg);
       continue;
     }
-    const row = document.createElement('div');
-    row.className = 'rrow';
+    const row = mkEl('div', 'rrow');
     const num = document.createElement('span');
     num.className = 'num';
     num.textContent = String(rg.id).padStart(2, '0');
@@ -921,8 +1246,7 @@ function renderReview() {
   }
 }
 
-// ---- drawer + header ------------------------------------------------------
-
+// ---- drawer + header
 function renderDrawer() {
   const n = S.records.length;
   $('drawer-label').textContent = `corrections.jsonl · ${n} record${n === 1 ? '' : 's'}`;
@@ -931,16 +1255,12 @@ function renderDrawer() {
   const list = $('drawer-list');
   list.textContent = '';
   if (!n) {
-    const e = document.createElement('span');
-    e.className = 'empty';
-    e.textContent = 'No records yet. Fix a region and save.';
+    const e = mkEl('span', 'empty', 'No records yet. Fix a region and save.');
     list.append(e);
     return;
   }
   for (const r of [...S.records].reverse()) {
-    const d = document.createElement('div');
-    d.className = 'rec';
-    d.textContent = JSON.stringify(r);
+    const d = mkEl('div', 'rec', JSON.stringify(r));
     list.append(d);
   }
 }
@@ -971,12 +1291,17 @@ function renderAll() {
   renderDrawer();
 }
 
-// ---- top-level wiring -----------------------------------------------------
-
+// ---- top-level wiring
 $('tab-read').addEventListener('click', () => setView('read'));
 $('tab-review').addEventListener('click', () => setView('review'));
 $('go-library').addEventListener('click', () => setView('library'));
 $('upload-btn').addEventListener('click', () => $('file-input').click());
+$('train-open').addEventListener('click', () => setView('train'));
+$('tr-train-btn').addEventListener('click', () => {
+  const pages = [...S.train.sel];
+  if (!pages.length) return;
+  withSocket(ws => ws.send(JSON.stringify({ t: 'train', pages })));
+});
 $('lib-empty').addEventListener('click', () => $('file-input').click());
 $('file-input').addEventListener('change', () => {
   if ($('file-input').files[0]) submit($('file-input').files[0]);

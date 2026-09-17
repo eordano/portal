@@ -7,14 +7,15 @@ import unittest
 from unittest import mock
 
 import fakes
+from fakes import final, kinds, text_stream, tool_stream
 from fakes import (TURN_DONE, FakeHTTPS, PortalServer, attach_bridge, collect_until_any,
                    drain_for, open_chat, openai_chunk, recv_json,
                    serve_tool_calls)
 
 import server
 
-from test_chat import ChatCase, deltas, final, kinds, text_stream
-from test_meta import MetaCase, tool_stream
+from test_chat import ChatCase
+from test_meta import MetaCase
 from test_streaming import INTERLEAVED_OPENAI_CHUNKS
 
 SPEACHES_MODELS = {
@@ -63,9 +64,7 @@ class VoicesTest(unittest.IsolatedAsyncioTestCase):
         self.patcher = self.fake.patch()
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
-        server._VOICES_CACHE[:] = [0.0, []]
-        self.addCleanup(lambda: server._VOICES_CACHE.__setitem__(
-            slice(None), [0.0, []]))
+        fakes.reset_voices(self)
 
     async def get_voices(self, portal):
         status, body = await http_get(portal.port, '/voices')
@@ -329,6 +328,34 @@ class ToolDeltaTest(ChatCase):
             self.assertTrue(ok)
             self.assertEqual(nbytes, 400)
             self.assertEqual(preview, 'x' * 160)
+        # The full text rides the same frame for the click-open detail,
+        # whole when it fits the bound.
+        for f in frames:
+            if f.get('t') == 'tool_result':
+                self.assertEqual(f['text'], 'x' * 400)
+
+    async def test_the_full_text_is_bounded_so_a_huge_result_cannot_flood(self):
+        self.fake.push_sse(INTERLEAVED_OPENAI_CHUNKS)
+        self.fake.push_sse(text_stream(["Done."]))
+        async with PortalServer() as portal:
+            with mock.patch.object(server, 'TOOL_TEXT_CHARS', 300):
+                chat = await open_chat(portal, 'td5')
+                bridge = await attach_bridge(portal, 'td5', chat)
+                await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
+                await serve_tool_calls(bridge, 2, reply='y' * 400)
+                frames = await collect_until_any(chat, TURN_DONE)
+                await bridge.close()
+                await chat.close()
+
+        self.assertNotIn('chat_err', kinds(frames))
+        texts = [f['text'] for f in frames if f.get('t') == 'tool_result']
+        self.assertEqual(len(texts), 2)
+        for text in texts:
+            self.assertEqual(text, 'y' * 300)
+        # bytes still counts the whole result, so the client can say
+        # "… of 400 bytes" under the truncated text.
+        for name, ok, preview, nbytes in tool_results(frames):
+            self.assertEqual(nbytes, 400)
 
     def test_anthropic_stream_reports_tool_args_as_they_accumulate(self):
         backend = server.AnthropicBackend()

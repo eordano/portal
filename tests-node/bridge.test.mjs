@@ -11,10 +11,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   ASK_MS, CLAUDE_SCROLLED, GATED, buildAgents, claudeListing, claudePanes,
   claudeReply, claudeState, claudeTranscript, clampTimeout, decisionName,
-  describe, makeEngine, makeExecTools, markerScan, markerTyped, paneId,
+  codexState, codexReply, codexPanes, codexListing,
+  describe, findPane, makeEngine, makeExecTools, markerScan, markerTyped, paneId,
   paneTail, patternKey, substitutePrompt,
 } from '../static/bridge-engine.mjs';
 import { LIMITS, grepCap } from '../static/bridge-tools.mjs';
@@ -276,7 +279,7 @@ test('makeExecTools only builds what the flags enabled', () => {
   assert.deepEqual(Object.keys(makeExecTools({})), []);
   assert.deepEqual(Object.keys(makeExecTools({ shell: true })), ['sh_run']);
   assert.deepEqual(Object.keys(makeExecTools({ tmux: true })),
-                   ['tmux_list', 'tmux_read', 'tmux_run', 'tmux_send']);
+                   ['tmux_list', 'tmux_read', 'tmux_run', 'tmux_wait', 'tmux_send']);
   assert.deepEqual(Object.keys(makeExecTools({ agents: {} })), []);
   assert.deepEqual(
     Object.keys(makeExecTools({ agents: { c: { argv: ['c', '{prompt}'] } } })),
@@ -563,4 +566,159 @@ test('grepCap stops a search that has run too long', () => {
   assert.equal(grepCap(0, 0, 0), '');
   assert.equal(grepCap(0, 0, LIMITS.MAX_GREP_MS), '10s');
   assert.equal(grepCap(LIMITS.MAX_GREP_FILES, 0, 0), '2000 files');
+});
+
+test('findPane picks the executable pane on PATH and nothing else', () => {
+  const { dir } = scratch();
+  const bin = path.join(dir, 'pane');
+  fs.writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, 'empty'));
+  assert.equal(findPane({ PATH: `${path.join(dir, 'empty')}:${dir}` }), bin);
+  assert.equal(findPane({ PATH: path.join(dir, 'empty') }), '');
+  assert.equal(findPane({}), '');
+});
+
+test('with a pane wrapper the tmux tools shell out to it, send stays raw tmux', async () => {
+  const { dir } = scratch();
+  const bin = path.join(dir, 'pane');
+  const log = path.join(dir, 'argv');
+  fs.writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" >> ${log}\n`
+    + 'case "$1" in ls) echo "0:1.2 fish /tmp";; read) echo "line";;'
+    + ' run) echo "out"; echo "pane: exit 1"; exit 1;; wait) echo "seen";; esac\n',
+    { mode: 0o755 });
+  const tools = makeExecTools({ tmux: true, pane: bin, agents: {} });
+  assert.deepEqual(Object.keys(tools).sort(),
+                   ['tmux_list', 'tmux_read', 'tmux_run', 'tmux_send', 'tmux_wait']);
+  assert.equal(await tools.tmux_list.run({}), '0:1.2 fish /tmp');
+  assert.equal(await tools.tmux_read.run({ pane: '0:1.2', lines: 7 }), 'line');
+  await assert.rejects(tools.tmux_run.run({ pane: '0:1.2', cmd: 'make' }), /out\npane: exit 1/);
+  assert.equal(await tools.tmux_wait.run({ pane: '0:1.2', marker: 'DONE', timeout_s: 9 }), 'seen');
+  await assert.rejects(tools.tmux_wait.run({ pane: '0:1.2', marker: '(' }), /not a valid pattern/);
+  await assert.rejects(tools.tmux_run.run({ pane: '../x', cmd: 'make' }), /bad pane id/);
+  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [
+    'ls',
+    'read', '0:1.2', '7',
+    'run', '0:1.2', 'make', '300', '40',
+    'wait', '0:1.2', 'DONE', '9', '20',
+  ]);
+});
+
+test('without a pane wrapper tmux_wait is still offered and gated', () => {
+  const tools = makeExecTools({ tmux: true, pane: '', agents: {} });
+  assert.ok(tools.tmux_wait && tools.tmux_run);
+  assert.ok(GATED.has('tmux_wait'));
+  assert.equal(patternKey('tmux_wait', { pane: '0:1.2', marker: 'x' }), '0:1.2');
+  assert.match(describe('tmux_wait', { pane: '0:1.2', marker: 'x' }), /0:1\.2.*\/x\//);
+});
+
+const CODEX_BOX = '\n› Ask Codex to do anything\n\n  gpt-6-astra default fast · /srv/app · task';
+test('Codex discovery recognizes composer and footer, not incidental text', () => {
+  assert.equal(codexState('• Finished.' + CODEX_BOX), 'idle');
+  assert.equal(codexState('• Working (2s • esc to interrupt)' + CODEX_BOX), 'busy');
+  assert.equal(codexState('• Finished.\n⠁ ⠄\n› Ask Codex to do anything⡀\n ⠠\n  gpt-6-astra default fast · /srv/app'), 'idle');
+  assert.equal(codexState('› Explain this codebase\n  90% context left · ? for shortcuts'), 'idle');
+  assert.equal(codexState('shell printed esc to interrupt\n$ '), null);
+  assert.equal(codexState('› an old transcript prompt\n• reply'), null);
+  assert.equal(codexState(IDLE), null);
+  assert.equal(codexPanes([{id:'%4',cmd:'ssh',cwd:'/srv',text:CODEX_BOX}])[0].pane, '%4');
+  assert.match(codexListing([]), /no recognized Codex/);
+});
+test('Codex refuses drafts, multi-line input, approval dialogs and menus', () => {
+  assert.equal(codexState(CODEX_BOX.replace('Ask Codex to do anything', 'my unfinished draft')), 'prompt');
+  assert.equal(codexState(CODEX_BOX.replace('Ask Codex to do anything', '\n  continuation draft')), 'prompt');
+  assert.equal(codexState('Would you like to run this command?\n› 1. Yes\n  2. No\n  Press enter to confirm or esc to cancel'), 'prompt');
+  assert.equal(codexState(CODEX_BOX.replace('Ask Codex to do anything', '/model')), 'prompt');
+});
+test('Codex replies exclude the prompt and composer; unchanged screens are explicit', () => {
+  assert.equal(codexReply(CODEX_BOX, '› Hi\n  second line\n• Hello.' + CODEX_BOX, 'Hi\nsecond line'), '• Hello.');
+  assert.equal(codexReply('• old' + CODEX_BOX, '• old' + CODEX_BOX, 'Hi'), CLAUDE_SCROLLED);
+});
+test('Codex replies strip a prompt wrapped across terminal lines', () => {
+  assert.equal(codexReply(CODEX_BOX, '› Please summarize the current task\n  without making any changes.\n• Working on tests.' + CODEX_BOX,
+    'Please summarize the current task without making any changes.'), '• Working on tests.');
+});
+test('Codex tools are opt-in, gated and pin approval to the pane', () => {
+  assert.deepEqual(Object.keys(makeExecTools({codex:false})), []);
+  assert.deepEqual(Object.keys(makeExecTools({codex:true})).sort(), ['codex_ask','codex_list']);
+  assert.ok(GATED.has('codex_list') && GATED.has('codex_ask'));
+  assert.equal(patternKey('codex_ask', {pane:'%4',prompt:'hi'}), '%4');
+  assert.equal(patternKey('codex_list', {}), '');
+  assert.match(describe('codex_ask', {pane:'%4',prompt:'hi'}), /codex in %4: hi/);
+});
+test('Codex asks refuse unsafe screens before sending and exchange multiline prompts', async () => {
+  const {dir} = scratch();
+  const stateFile = path.join(dir,'state.json');
+  const logFile = path.join(dir,'calls.jsonl');
+  const bin = path.join(dir,'tmux');
+  fs.writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const file=${JSON.stringify(stateFile)}, log=${JSON.stringify(logFile)};
+const state=JSON.parse(fs.readFileSync(file));
+const [cmd,...args]=process.argv.slice(2);
+fs.appendFileSync(log,JSON.stringify({cmd,args})+'\\n');
+if(cmd==='capture-pane') {
+  if(!state.sent) console.log(state.before);
+  else {state.reads++; console.log(state.reads===1 ? '• Working (1s • esc to interrupt)' + ${JSON.stringify(CODEX_BOX)} : '› Hi\\n  second line\\n• Hello.' + ${JSON.stringify(CODEX_BOX)});}
+}
+if(cmd==='load-buffer') state.prompt=fs.readFileSync(0,'utf8');
+if(cmd==='send-keys') state.sent=true;
+fs.writeFileSync(file,JSON.stringify(state));
+`, {mode:0o755});
+  const oldPath=process.env.PATH;
+  process.env.PATH=dir+path.delimiter+oldPath;
+  const tools=makeExecTools({codex:true});
+  try {
+    for (const before of ['• Working (1s • esc to interrupt)'+CODEX_BOX, CODEX_BOX.replace('Ask Codex to do anything','draft'), '$ shell']) {
+      fs.writeFileSync(stateFile,JSON.stringify({before,reads:0}));
+      fs.writeFileSync(logFile,'');
+      await assert.rejects(tools.codex_ask.run({pane:'%4',prompt:'Hi'}));
+      assert.ok(fs.readFileSync(logFile,'utf8').split('\n').filter(Boolean).every(l=>JSON.parse(l).cmd==='capture-pane'));
+    }
+    fs.writeFileSync(stateFile,JSON.stringify({before:CODEX_BOX,reads:0}));
+    const pending=tools.codex_ask.run({pane:'%4',prompt:'Hi\nsecond line',timeout_s:15});
+    await assert.rejects(tools.codex_ask.run({pane:'%4',prompt:'collision'}),/in flight/);
+    assert.equal(await pending,'• Hello.');
+    assert.equal(JSON.parse(fs.readFileSync(stateFile)).prompt,'Hi\nsecond line');
+    const calls=fs.readFileSync(logFile,'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(calls.some(c=>c.cmd==='paste-buffer'&&c.args.includes('-p')));
+  } finally { process.env.PATH=oldPath; }
+});
+
+
+test('CLI help exits offline before root, config, MCP, or WebSocket setup', () => {
+  const cli = fileURLToPath(new URL('../static/connect.mjs', import.meta.url));
+  for (const flag of ['--help', '-h']) {
+    const result = spawnSync(process.execPath, ['--no-experimental-websocket', cli,
+      flag, '--root', '/portal-help-missing-root', '--agents', '/missing-agents.json',
+      '--mcp', 'portal-help-do-not-execute'], {encoding:'utf8',timeout:5000});
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    for (const option of ['--server', '--room', '--root', '--write', '--tmux',
+      '--claude', '--codex', '--shell', '--agents', '--mcp', '--daemon',
+      '--policy', '--audit', '--pane', '--no-pane']) assert.ok(result.stdout.includes(option));
+    assert.match(result.stdout, /Usage:/);
+    assert.match(result.stdout, /PORTAL_SERVER/);
+    assert.match(result.stdout, /PORTAL_ROOM/);
+    assert.match(result.stdout, /PORTAL_PANE/);
+  }
+});
+test('CLI rejects unknown flags, missing values, and positional arguments', () => {
+  const cli = fileURLToPath(new URL('../static/connect.mjs', import.meta.url));
+  for (const args of [['--codxe'], ['--server'], ['--room', '--codex'],
+    ['--root='], ['--mcp='], ['unexpected'], ['--codex=false']]) {
+    const result = spawnSync(process.execPath, [cli,...args], {encoding:'utf8',timeout:5000});
+    assert.equal(result.status, 2, JSON.stringify({args,...result}));
+    assert.match(result.stderr, /portal --help/);
+    assert.equal(result.stdout, '');
+  }
+});
+test('CLI accepts equals syntax and repeated MCP options before runtime setup', () => {
+  const cli = fileURLToPath(new URL('../static/connect.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, ['--no-experimental-websocket', cli,
+    '--server=wss://portal.example', '--room=private', '--root=.',
+    '--codex', '--claude', '--tmux', '--no-pane', '--daemon',
+    '--mcp=first', '--mcp', 'second'], {encoding:'utf8',timeout:5000});
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /needs the global WebSocket/);
+  assert.doesNotMatch(result.stderr, /Run portal --help/);
 });

@@ -29,7 +29,7 @@ import asyncio
 import json
 import os
 import sys
-import time
+from urllib.parse import quote
 
 from websockets.asyncio.client import connect
 
@@ -260,7 +260,6 @@ def lane_url(server, room):
             server = ws + server[len(scheme):]
     if not server.startswith(('ws://', 'wss://')):
         server = 'ws://' + server
-    from urllib.parse import quote
     return '%s/?intent=tools&room=%s' % (server, quote(room, safe=''))
 
 

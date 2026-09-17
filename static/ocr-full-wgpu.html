@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Portal · Full WGPU</title>
+<style>
+  :root{
+    --bg:#161518; --canvas:#0D0C0E; --card:#1D1C21; --card-deep:#0D0C0F;
+    --line:rgba(255,255,255,0.08); --line-strong:rgba(255,255,255,0.14);
+    --text:#FCFCFC; --soft:#CFCDD4; --mid:#A29DAA; --muted:#736E7D;
+    --ruby:#FF2D55; --ruby-soft:#FF859C; --ruby-dim:rgba(255,45,85,0.14);
+    --ruby-line:rgba(255,45,85,0.5); --green:#30CD00;
+    --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
+  }
+  *{ box-sizing:border-box; margin:0; padding:0; }
+  /* Scrollbars in the app's own palette: standard properties for Firefox,
+     Chromium 121+ and Safari 18.2+, -webkit rules for older Safari.
+     scrollbar-color inherits; scrollbar-width does not, hence the star. */
+  *{ scrollbar-width:thin; }
+  :root{ scrollbar-color:var(--line-strong) transparent; }
+  ::-webkit-scrollbar{ width:8px; height:8px; }
+  ::-webkit-scrollbar-track{ background:transparent; }
+  ::-webkit-scrollbar-thumb{
+    background:var(--line-strong); border-radius:999px;
+    border:2px solid transparent; background-clip:padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover{ background:var(--muted); background-clip:padding-box; }
+  ::-webkit-scrollbar-corner{ background:transparent; }
+  html,body{ height:100%; }
+  body{
+    min-height:100dvh; background:var(--bg); color:var(--text);
+    font-family:'Inter UI',Inter,-apple-system,system-ui,'Segoe UI',sans-serif;
+    font-size:14px; -webkit-tap-highlight-color:transparent;
+  }
+  a{ color:var(--ruby-soft); text-decoration:none; }
+
+  #hdr{
+    height:56px; display:flex; align-items:center; gap:12px;
+    padding:0 20px; border-bottom:1px solid var(--line);
+    position:sticky; top:0; background:var(--bg); z-index:10;
+  }
+  #hdr .brand{ font-weight:700; font-size:16px; }
+  #hdr .crumb{ color:var(--muted); font-size:16px; }
+  .spacer{ flex:1; }
+  .chip{
+    display:inline-flex; align-items:center; justify-content:center; gap:6px;
+    height:22px; border-radius:9999px; font-size:10px; font-weight:700;
+    letter-spacing:0.06em; padding:0 10px;
+    background:rgba(255,255,255,0.06); border:1px solid var(--line-strong); color:var(--mid);
+  }
+  .chip.ruby{ background:var(--ruby-dim); border-color:var(--ruby-line); color:var(--ruby-soft); }
+  .chip.green{ background:rgba(48,205,0,0.16); border-color:rgba(48,205,0,0.5); color:var(--green); }
+  .chip.warn{ background:rgba(255,159,10,0.14); border-color:rgba(255,159,10,0.5); color:#FFB84D; }
+
+  main{ max-width:1080px; margin:0 auto; padding:32px 24px 80px; display:flex; flex-direction:column; gap:20px; }
+  h1{ font-size:22px; font-weight:700; }
+  .sub{ color:var(--mid); font-size:13px; max-width:72ch; }
+
+  .card{
+    background:var(--card); border:1px solid rgba(255,255,255,0.10);
+    border-radius:14px; padding:18px 20px; display:flex; flex-direction:column; gap:12px;
+  }
+  .card h2{ font-size:15px; font-weight:700; display:flex; align-items:center; gap:10px; }
+  .card h2 .chip{ margin-left:auto; }
+
+  table.kv{ border-collapse:collapse; width:100%; font:12px var(--mono); }
+  table.kv td{ padding:5px 8px; border-top:1px solid var(--line); color:var(--soft); }
+  table.kv td:first-child{ color:var(--mid); width:44%; }
+  table.kv td:last-child{ text-align:right; }
+  table.kv td.ruby{ color:var(--ruby-soft); }
+
+  .btn{
+    display:inline-flex; align-items:center; gap:6px; height:30px; padding:0 16px;
+    border-radius:12px; background:rgba(255,255,255,0.08); color:#ECEBED;
+    font-weight:600; font-size:12px; cursor:pointer; border:0;
+    transition:background 150ms ease-out;
+  }
+  .btn:hover{ background:rgba(255,255,255,0.14); }
+  .btn.primary{ background:var(--ruby); color:#fff; font-weight:700; box-shadow:0 0 24px rgba(255,45,85,0.3); }
+  .btn.primary:hover{ background:#FF4B6E; }
+  .btn:disabled{ opacity:0.4; cursor:default; }
+  .row{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+
+  .file-row{ display:grid; grid-template-columns:minmax(140px,1.4fr) 90px 1fr 110px; gap:10px; align-items:center; font-size:12px; }
+  .file-row .name{ font:600 12px var(--mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .file-row .size{ font:11px var(--mono); color:var(--muted); text-align:right; }
+  .prog{ height:6px; border-radius:9999px; background:rgba(255,255,255,0.08); overflow:hidden; }
+  .prog > div{ height:100%; width:0; background:var(--ruby); transition:width 120ms linear; }
+  .prog.ok > div{ background:var(--green); }
+  .file-row .state{ font:600 10px var(--mono); color:var(--mid); text-align:right; letter-spacing:0.04em; }
+
+  .out{
+    background:var(--card-deep); border:1px solid var(--line); border-radius:10px;
+    padding:12px 14px; font:12px/1.6 var(--mono); color:var(--soft);
+    min-height:64px; max-height:280px; overflow-y:auto; white-space:pre-wrap;
+  }
+  .out .dim{ color:var(--muted); }
+  .out .err{ color:var(--ruby-soft); }
+  #status{ font:600 11px var(--mono); color:var(--muted); }
+  input[type=file]{ display:none; }
+  input[type=text]{
+    height:30px; padding:0 12px; border-radius:10px; font-size:12px;
+    background:rgba(255,255,255,0.05); border:1px solid var(--line-strong);
+    color:var(--text);
+  }
+
+  #read-body{ display:flex; gap:16px; align-items:flex-start; flex-wrap:wrap; }
+  #stage{
+    flex:1.4; min-width:320px; background:var(--canvas); border-radius:12px;
+    padding:12px; display:flex; align-items:center; justify-content:center;
+    min-height:220px; border:1.5px dashed var(--line-strong);
+  }
+  #stage.has-img{ border-style:solid; border-color:var(--line); }
+  #frame{ position:relative; max-width:100%; display:none; }
+  #page-img{ max-width:100%; max-height:70vh; display:block; border-radius:8px; }
+  .region{
+    position:absolute; border-radius:4px; cursor:pointer;
+    border:1px solid rgba(255,255,255,0.35);
+    transition:background 120ms ease-out, border-color 120ms ease-out;
+  }
+  .region:hover{ background:rgba(255,255,255,0.12); }
+  .region.saved{ border-color:rgba(48,205,0,0.65); }
+  .region.active{ border:2px solid var(--ruby); box-shadow:0 0 18px rgba(255,45,85,0.35); }
+  #read-side{ flex:1; min-width:280px; display:flex; flex-direction:column; gap:10px; }
+  #editor{ display:none; flex-direction:column; gap:8px; border:1.5px solid var(--ruby-line);
+    border-radius:12px; padding:12px; background:var(--card-deep); }
+  #editor .rlabel{ font:700 10px var(--mono); color:var(--ruby-soft); letter-spacing:0.06em; }
+  #editor .model{ font:12px/1.6 var(--mono); color:var(--muted); white-space:pre-wrap; max-height:100px; overflow-y:auto; }
+  #editor textarea{
+    width:100%; background:rgba(255,255,255,0.05); border:1px solid var(--ruby-line);
+    border-radius:8px; color:var(--text); font-family:inherit; font-size:13px;
+    line-height:1.6; padding:10px 12px; resize:vertical; min-height:72px;
+  }
+
+  .doc-row{ display:grid; grid-template-columns:1fr auto auto auto; gap:10px; align-items:center;
+    font:12px var(--mono); padding:6px 8px; border-top:1px solid var(--line); }
+  .doc-row .name{ color:var(--soft); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .doc-row .meta{ color:var(--muted); font-size:11px; }
+  .doc-row button{ height:24px; padding:0 10px; font-size:11px; }
+
+  .train-row{ display:flex; align-items:center; gap:10px; font:12px var(--mono);
+    padding:6px 8px; border-top:1px solid var(--line); color:var(--soft); }
+  .train-row .meta{ color:var(--muted); margin-left:auto; font-size:11px; }
+  #loss-canvas{ width:100%; height:90px; background:var(--card-deep);
+    border:1px solid var(--line); border-radius:10px; display:none; }
+</style>
+</head>
+<body>
+<div id="hdr">
+  <span class="brand">Portal</span><span class="crumb">·</span>
+  <span class="crumb">OCR</span><span class="crumb">·</span>
+  <span style="font-weight:700">Full WGPU</span>
+  <span class="chip ruby">IN-BROWSER</span>
+  <div class="spacer"></div>
+  <span class="chip" id="chip-gpu">GPU …</span>
+  <span class="chip" id="chip-model">MODEL …</span>
+  <span class="chip" id="chip-engine">ENGINE OFF</span>
+  <span class="chip" id="chip-offline">OFFLINE …</span>
+</div>
+<main>
+  <div>
+    <h1>dots.ocr, entirely in this tab</h1>
+    <p class="sub">The model streams from this portal into OPFS once, then the nv-ocr-web wasm
+    engine builds the same wgpu vision tower and W4 graph decoder the native server runs.
+    Page, engine and glue precache through a service worker, so everything below keeps working
+    with the network cable pulled; corrections share the /ocr-read history store.</p>
+  </div>
+
+  <div class="card" id="card-gpu">
+    <h2>WebGPU capability <span class="chip" id="gpu-verdict">probing…</span></h2>
+    <div id="gpu-detail" class="sub"></div>
+    <table class="kv" id="gpu-table"></table>
+  </div>
+
+  <div class="card" id="card-model">
+    <h2>Model in OPFS <span class="chip" id="model-verdict">checking…</span></h2>
+    <div id="model-detail" class="sub"></div>
+    <div id="model-files" style="display:flex; flex-direction:column; gap:8px;"></div>
+    <div class="row">
+      <button class="btn primary" id="btn-download" disabled>Download model</button>
+      <button class="btn" id="btn-verify" disabled>Verify sha256</button>
+      <button class="btn" id="btn-clear" disabled>Clear OPFS copy</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Read <span class="chip" id="read-verdict">ENGINE OFF</span></h2>
+    <div class="row">
+      <button class="btn primary" id="btn-init">Init engine from OPFS</button>
+      <button class="btn" id="btn-pick">Choose page image…</button>
+      <input type="file" id="pick" accept="image/png,image/jpeg,image/webp">
+      <button class="btn" id="btn-ocr" disabled>Run OCR</button>
+    </div>
+    <div id="read-body">
+      <div id="stage">
+        <span class="sub" id="stage-hint">Drop or choose a page image.</span>
+        <div id="frame"><img id="page-img" alt="page"><div id="overlay"></div></div>
+      </div>
+      <div id="read-side">
+        <div id="editor">
+          <span class="rlabel" id="ed-label"></span>
+          <div class="model" id="ed-model"></div>
+          <textarea id="ed-text" spellcheck="false"></textarea>
+          <div class="row">
+            <button class="btn primary" id="ed-save">Save correction</button>
+            <button class="btn" id="ed-close">Close</button>
+          </div>
+        </div>
+        <div class="out" id="read-out"><span class="dim">Init the engine, pick an image, then Run OCR.
+Regions land as boxes on the page; click one to correct its text. Corrections stay in this
+browser (same store as /ocr-read) and feed the train card below.</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Pages in this browser <span class="chip" id="lib-count"></span></h2>
+    <div id="lib-rows"></div>
+  </div>
+
+  <div class="card">
+    <h2>Train on corrections <span class="chip" id="train-verdict"></span></h2>
+    <div class="sub">Selects corrected pages from the local store and drives the wasm QLoRA
+    entry point (the native 20-step gate holds its trajectory at 0.212043 → 0.001704).</div>
+    <div id="train-rows"></div>
+    <div class="row">
+      <button class="btn primary" id="btn-train">Start training</button>
+    </div>
+    <canvas id="loss-canvas" width="640" height="90"></canvas>
+    <div class="out" id="train-out"><span class="dim">Step frames stream here with a live loss line.</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Adapters in OPFS <span class="chip" id="ad-count"></span></h2>
+    <div id="ad-rows"></div>
+    <div class="row">
+      <input type="text" id="ad-name" placeholder="adapter name">
+      <button class="btn" id="btn-ad-import">Import adapter files…</button>
+      <input type="file" id="ad-files" multiple accept=".json,.safetensors,application/octet-stream">
+      <button class="btn" id="btn-ad-off" disabled>Deactivate</button>
+    </div>
+    <div class="sub">An adapter is a PEFT pair (adapter_config.json + adapter_model.safetensors).
+    Activating rebuilds the engine with the adapter's LoRA slices recorded into the decoder
+    graph, exactly as the native serving arm hot-loads; deactivating rebuilds without them.</div>
+  </div>
+
+  <div id="status"></div>
+</main>
+
+<script type="module">
+import * as glue from '/ocr-web/glue.js';
+import { createHistory } from '/ocr-history.js';
+
+const $ = (id) => document.getElementById(id);
+const fmtMB = (n) => (n / 1048576).toFixed(1) + ' MB';
+const status = (s) => { $('status').textContent = s; };
+const H = createHistory();
+
+const outLine = (out, txt, cls) => {
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = txt;
+  out.append(d);
+  out.scrollTop = out.scrollHeight;
+  return d;
+};
+
+// ---- service worker: page + engine survive the cable pull
+async function registerSw() {
+  const chip = $('chip-offline');
+  if (!('serviceWorker' in navigator)) {
+    chip.textContent = 'OFFLINE N/A'; chip.className = 'chip'; return;
+  }
+  try {
+    await navigator.serviceWorker.register('/ocr-web/sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+    const cached = await caches.match('/ocr-web/nv_ocr_web_bg.wasm');
+    chip.textContent = cached ? 'OFFLINE READY' : 'OFFLINE PARTIAL';
+    chip.className = cached ? 'chip green' : 'chip warn';
+  } catch (e) {
+    chip.textContent = 'OFFLINE ERR'; chip.className = 'chip ruby';
+    status(`service worker: ${e}`);
+  }
+}
+
+// ---- WebGPU capability probe
+const WASM32_MEMORY_CEILING = 4 * 1024 * 1024 * 1024;
+const WANT_LIMITS = [
+  ['maxStorageBufferBindingSize', 128 << 20],
+  ['maxBufferSize', 256 << 20],
+  ['maxComputeInvocationsPerWorkgroup', 256],
+  ['maxComputeWorkgroupStorageSize', 16384],
+  ['maxComputeWorkgroupsPerDimension', 65535],
+];
+const WANT_FEATURES = [
+  ['subgroups', 'the tree-twin fallback kernels run instead'],
+  ['shader-f16', 'optional: bf16 is emulated via bit ops either way'],
+  ['timestamp-query', 'optional: kernel timing only'],
+];
+
+async function probeGpu() {
+  const tbl = $('gpu-table'), verdict = $('gpu-verdict'), detail = $('gpu-detail');
+  const row = (k, v, cls = '') => {
+    const tr = document.createElement('tr');
+    const td1 = document.createElement('td'); td1.textContent = k;
+    const td2 = document.createElement('td'); td2.textContent = v; td2.className = cls;
+    tr.append(td1, td2); tbl.append(tr);
+  };
+  if (!navigator.gpu) {
+    verdict.textContent = 'NO WEBGPU'; verdict.className = 'chip ruby';
+    detail.textContent = 'navigator.gpu is missing — this browser cannot run the engine.';
+    $('chip-gpu').textContent = 'GPU NONE'; $('chip-gpu').className = 'chip ruby';
+    return;
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) {
+    verdict.textContent = 'NO ADAPTER'; verdict.className = 'chip ruby';
+    detail.textContent = 'requestAdapter() returned null.';
+    $('chip-gpu').textContent = 'GPU NONE'; $('chip-gpu').className = 'chip ruby';
+    return;
+  }
+  const info = adapter.info || {};
+  row('adapter', [info.vendor, info.architecture, info.device].filter(Boolean).join(' · ') || 'unnamed');
+  let ok = true;
+  for (const [name, want] of WANT_LIMITS) {
+    const have = adapter.limits[name];
+    const good = have >= want;
+    ok = ok && good;
+    row(name, have >= 1048576 ? fmtMB(have) : String(have), good ? '' : 'ruby');
+  }
+  for (const [feat, why] of WANT_FEATURES) {
+    const have = adapter.features.has(feat);
+    row(`feature: ${feat}`, have ? 'yes' : `no — ${why}`);
+  }
+  if (M.manifest?.available) {
+    const total = M.manifest.files.reduce((n, f) => n + f.size, 0);
+    const fits = total < WASM32_MEMORY_CEILING;
+    row('checkpoint vs wasm32 4 GiB heap', `${fmtMB(total)} ${fits ? '(fits)' : '(exceeds — bf16 checkpoint cannot stage in-tab yet)'}`, fits ? '' : 'ruby');
+  }
+  try {
+    const askLimits = {};
+    for (const name of ['maxStorageBufferBindingSize', 'maxBufferSize'])
+      askLimits[name] = adapter.limits[name];
+    const askFeatures = WANT_FEATURES.map(([f]) => f).filter((f) => adapter.features.has(f));
+    const device = await adapter.requestDevice({ requiredLimits: askLimits, requiredFeatures: askFeatures });
+    row('device', `granted (storage binding ${fmtMB(device.limits.maxStorageBufferBindingSize)})`);
+    device.destroy();
+    verdict.textContent = ok ? 'READY' : 'DEGRADED';
+    verdict.className = ok ? 'chip green' : 'chip warn';
+    $('chip-gpu').textContent = 'GPU OK'; $('chip-gpu').className = 'chip green';
+    detail.textContent = adapter.features.has('subgroups')
+      ? 'Adapter offers everything the fast kernels want.'
+      : 'No subgroup ops: the engine selects the fallback kernel variants.';
+  } catch (e) {
+    verdict.textContent = 'DEVICE REFUSED'; verdict.className = 'chip ruby';
+    detail.textContent = `requestDevice failed: ${e}`;
+    $('chip-gpu').textContent = 'GPU ERR'; $('chip-gpu').className = 'chip ruby';
+  }
+}
+
+// ---- model download into OPFS
+const OPFS_DIR = glue.MODEL_DIR;
+const M = { manifest: null, rows: new Map(), busy: false };
+const verifiedKey = (f) => `ocr-model-verified:${f.name}:${f.sha256}`;
+
+async function opfsDir(create) {
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle(OPFS_DIR, { create });
+}
+
+async function opfsSize(name) {
+  try {
+    const dir = await opfsDir(false);
+    const fh = await dir.getFileHandle(name);
+    return (await fh.getFile()).size;
+  } catch { return -1; }
+}
+
+function fileRow(f) {
+  const el = document.createElement('div');
+  el.className = 'file-row';
+  const name = document.createElement('span'); name.className = 'name'; name.textContent = f.name;
+  const size = document.createElement('span'); size.className = 'size'; size.textContent = fmtMB(f.size);
+  const prog = document.createElement('div'); prog.className = 'prog'; prog.append(document.createElement('div'));
+  const state = document.createElement('span'); state.className = 'state'; state.textContent = '…';
+  el.append(name, size, prog, state);
+  $('model-files').append(el);
+  return { el, bar: prog, fill: prog.firstElementChild, state };
+}
+
+function setRow(r, frac, state, done) {
+  r.fill.style.width = `${Math.round(frac * 100)}%`;
+  r.bar.classList.toggle('ok', !!done);
+  r.state.textContent = state;
+}
+
+async function refreshModelCard() {
+  $('model-files').replaceChildren();
+  M.rows.clear();
+  let idx;
+  try {
+    idx = await (await fetch('/ocr-model/index')).json();
+  } catch (e) {
+    $('model-verdict').textContent = 'PORTAL OFFLINE'; $('model-verdict').className = 'chip warn';
+    $('model-detail').textContent = `manifest fetch failed (${e}); the OPFS copy below still serves the engine.`;
+    const dir = await opfsDir(false).catch(() => null);
+    let present = 0;
+    if (dir) for await (const [, h] of dir.entries()) if (h.kind === 'file') present++;
+    $('chip-model').textContent = present ? 'MODEL LOCAL' : 'MODEL NONE';
+    $('chip-model').className = present ? 'chip green' : 'chip ruby';
+    return;
+  }
+  M.manifest = idx;
+  if (!idx.available) {
+    $('model-verdict').textContent = 'UNAVAILABLE'; $('model-verdict').className = 'chip ruby';
+    $('model-detail').textContent = idx.missing?.length
+      ? `The portal has no model dir: set ${idx.missing.join(', ')} on the server.`
+      : (idx.error || 'model dir unavailable');
+    $('chip-model').textContent = 'MODEL NONE'; $('chip-model').className = 'chip ruby';
+    return;
+  }
+  let total = 0, present = 0, verified = 0;
+  for (const f of idx.files) {
+    total += f.size;
+    const r = fileRow(f);
+    M.rows.set(f.name, r);
+    const have = await opfsSize(f.name);
+    if (have === f.size && localStorage.getItem(verifiedKey(f))) {
+      setRow(r, 1, 'verified ✓', true); present++; verified++;
+    } else if (have === f.size) {
+      setRow(r, 1, 'present — verify', false); present++;
+    } else if (have > 0) {
+      setRow(r, have / f.size, `partial ${fmtMB(have)} — redownload`, false);
+    } else {
+      setRow(r, 0, 'missing', false);
+    }
+  }
+  const all = idx.files.length;
+  $('model-detail').textContent = `${all} files, ${fmtMB(total)} total, served by this portal from its snapshot dir.`;
+  const v = $('model-verdict');
+  if (verified === all) { v.textContent = 'VERIFIED'; v.className = 'chip green'; }
+  else if (present === all) { v.textContent = 'PRESENT'; v.className = 'chip warn'; }
+  else { v.textContent = `${present}/${all} PRESENT`; v.className = 'chip'; }
+  $('chip-model').textContent = verified === all ? 'MODEL OK' : 'MODEL …';
+  $('chip-model').className = verified === all ? 'chip green' : 'chip';
+  $('btn-download').disabled = M.busy || present === all;
+  $('btn-verify').disabled = M.busy || present === 0;
+  $('btn-clear').disabled = M.busy || (present === 0);
+}
+
+async function sha256Hex(buf) {
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256File(name) {
+  const dir = await opfsDir(false);
+  const fh = await dir.getFileHandle(name);
+  return sha256Hex(await (await fh.getFile()).arrayBuffer());
+}
+
+async function downloadOne(f) {
+  const r = M.rows.get(f.name);
+  const have = await opfsSize(f.name);
+  if (have === f.size) return;
+  const dir = await opfsDir(true);
+  const fh = await dir.getFileHandle(f.name, { create: true });
+  const writable = await fh.createWritable();
+  const resp = await fetch(`/ocr-model/file/${encodeURIComponent(f.name)}`);
+  if (!resp.ok) { await writable.abort(); throw new Error(`${f.name}: HTTP ${resp.status}`); }
+  const reader = resp.body.getReader();
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await writable.write(value);
+    got += value.byteLength;
+    setRow(r, got / f.size, `${fmtMB(got)} / ${fmtMB(f.size)}`, false);
+  }
+  await writable.close();
+  if (got !== f.size) throw new Error(`${f.name}: got ${got} of ${f.size} bytes`);
+  setRow(r, 1, 'present — verifying', false);
+}
+
+async function verifyOne(f) {
+  const r = M.rows.get(f.name);
+  setRow(r, 1, 'sha256…', false);
+  const sha = await sha256File(f.name);
+  if (sha === f.sha256) {
+    localStorage.setItem(verifiedKey(f), '1');
+    setRow(r, 1, 'verified ✓', true);
+    return true;
+  }
+  localStorage.removeItem(verifiedKey(f));
+  setRow(r, 0, 'sha MISMATCH — redownload', false);
+  const dir = await opfsDir(false);
+  await dir.removeEntry(f.name);
+  return false;
+}
+
+async function withBusy(fn) {
+  if (M.busy) return;
+  M.busy = true;
+  ['btn-download', 'btn-verify', 'btn-clear'].forEach((b) => { $(b).disabled = true; });
+  try { await fn(); }
+  catch (e) { status(String(e)); }
+  finally { M.busy = false; await refreshModelCard(); }
+}
+
+$('btn-download').onclick = () => withBusy(async () => {
+  for (const f of M.manifest.files) { await downloadOne(f); await verifyOne(f); }
+  status('model landed in OPFS and verified');
+});
+$('btn-verify').onclick = () => withBusy(async () => {
+  for (const f of M.manifest.files) if (await opfsSize(f.name) === f.size) await verifyOne(f);
+});
+$('btn-clear').onclick = () => withBusy(async () => {
+  const root = await navigator.storage.getDirectory();
+  await root.removeEntry(OPFS_DIR, { recursive: true }).catch(() => {});
+  for (const f of M.manifest?.files || []) localStorage.removeItem(verifiedKey(f));
+  status('OPFS copy cleared');
+});
+
+// ---- engine
+const E = { ready: false, info: null, adapter: null, busy: false };
+
+function setEngineChips() {
+  const chip = $('chip-engine'), verdict = $('read-verdict');
+  if (E.busy) {
+    chip.textContent = 'ENGINE INIT…'; chip.className = 'chip warn';
+    verdict.textContent = 'INITIALIZING'; verdict.className = 'chip warn';
+  } else if (E.ready) {
+    const ad = E.adapter ? ` +${E.adapter}` : '';
+    chip.textContent = `ENGINE OK${ad}`; chip.className = 'chip green';
+    verdict.textContent = `READY (kv ${E.info?.kv_span ?? '?'}${ad})`; verdict.className = 'chip green';
+  } else {
+    chip.textContent = 'ENGINE OFF'; chip.className = 'chip';
+    verdict.textContent = 'ENGINE OFF'; verdict.className = 'chip';
+  }
+  $('btn-ocr').disabled = !(E.ready && R.bytes);
+  $('btn-ad-off').disabled = !(E.ready && E.adapter);
+}
+
+// Applying an adapter is an engine rebuild: the graph records LoRA slices at
+// construction (same rule as the native serving arm, where reload rebuilds
+// beside the resident decoder), so load/unload re-runs initFromOpfs with or
+// without the staged adapter.
+async function initEngine(adapterName) {
+  if (E.busy) return;
+  E.busy = true; E.ready = false; setEngineChips();
+  const readOut = $('read-out');
+  readOut.replaceChildren();
+  const lines = new Map();
+  const res = await glue.initFromOpfs((p) => {
+    if (p.type === 'open') lines.set(p.name, outLine(readOut, `open ${p.name} (${fmtMB(p.size)})`, 'dim'));
+    else if (p.type === 'load' && lines.has(p.name))
+      lines.get(p.name).textContent = `stage ${p.name}  ${fmtMB(p.got)} / ${fmtMB(p.size)}`;
+  }, { adapter: adapterName || null });
+  E.busy = false;
+  E.ready = !!res.ok;
+  E.info = res.info || null;
+  E.adapter = res.ok ? (res.adapter || null) : null;
+  if (res.ok) {
+    const ad = res.info?.adapter ? ` — adapter ${adapterName}: ${res.info.adapter.matched} modules @ rank ${res.info.adapter.rank}` : '';
+    outLine(readOut, `engine ready — ${res.files.length} files, kv span ${res.info?.kv_span}${ad}`);
+  } else {
+    outLine(readOut, `init failed: ${res.error}`, 'err');
+  }
+  setEngineChips();
+  renderAdapters();
+  return res;
+}
+
+$('btn-init').onclick = () => initEngine(E.adapter);
+
+// ---- read view: image, overlay, corrections
+const R = { sha: null, bytes: null, mediaType: null, regions: [], texts: {}, status: {}, sources: {}, drafts: {}, activeId: null };
+
+function regionSaved(id) { return Object.prototype.hasOwnProperty.call(R.texts, id); }
+
+function renderOverlay() {
+  const overlay = $('overlay'), img = $('page-img');
+  overlay.replaceChildren();
+  if (!img.naturalWidth) return;
+  for (const rg of R.regions) {
+    if (!Array.isArray(rg.bbox)) continue;
+    const [x1, y1, x2, y2] = rg.bbox;
+    const d = document.createElement('div');
+    d.className = 'region' + (regionSaved(rg.id) ? ' saved' : '') + (rg.id === R.activeId ? ' active' : '');
+    d.style.left = `${(x1 / img.naturalWidth) * 100}%`;
+    d.style.top = `${(y1 / img.naturalHeight) * 100}%`;
+    d.style.width = `${((x2 - x1) / img.naturalWidth) * 100}%`;
+    d.style.height = `${((y2 - y1) / img.naturalHeight) * 100}%`;
+    d.title = `${rg.category || 'region'} #${rg.id}`;
+    d.onclick = () => openEditor(rg.id);
+    overlay.append(d);
+  }
+  overlay.style.position = 'absolute';
+  overlay.style.inset = '0';
+}
+
+function saveLocalMeta() {
+  if (!R.sha) return;
+  const img = $('page-img');
+  H.saveMeta(R.sha, {
+    mediaType: R.mediaType || 'image/png',
+    W: img.naturalWidth || 0, H: img.naturalHeight || 0,
+    regions: R.regions.map((rg) => ({ id: rg.id, bbox: rg.bbox, category: rg.category, model: rg.model })),
+    texts: R.texts, sources: R.sources, status: R.status, drafts: R.drafts,
+    complete: true,
+  });
+  renderLibrary();
+  renderTrainRows();
+}
+
+function openEditor(id) {
+  R.activeId = id;
+  const rg = R.regions.find((r) => r.id === id);
+  if (!rg) return;
+  $('editor').style.display = 'flex';
+  $('ed-label').textContent = `${rg.category || 'REGION'} #${id}${regionSaved(id) ? ' — corrected' : ''}`;
+  $('ed-model').textContent = rg.model || '(no model text)';
+  $('ed-text').value = R.texts[id] ?? R.drafts[id] ?? rg.model ?? '';
+  renderOverlay();
+}
+
+$('ed-text').oninput = () => {
+  if (R.activeId == null) return;
+  R.drafts[R.activeId] = $('ed-text').value;
+  clearTimeout(R._draftTimer);
+  R._draftTimer = setTimeout(saveLocalMeta, 500);
+};
+$('ed-save').onclick = () => {
+  if (R.activeId == null) return;
+  R.texts[R.activeId] = $('ed-text').value;
+  R.status[R.activeId] = 'saved';
+  R.sources[R.activeId] = 'wgpu-local';
+  delete R.drafts[R.activeId];
+  saveLocalMeta();
+  openEditor(R.activeId);
+  status(`region ${R.activeId} correction saved locally`);
+};
+$('ed-close').onclick = () => {
+  R.activeId = null;
+  $('editor').style.display = 'none';
+  renderOverlay();
+};
+
+async function loadImage(bytes, mediaType, sha) {
+  R.bytes = bytes; R.mediaType = mediaType;
+  R.sha = sha || await sha256Hex(bytes);
+  R.regions = []; R.texts = {}; R.status = {}; R.sources = {}; R.drafts = {}; R.activeId = null;
+  const img = $('page-img');
+  img.src = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+  await img.decode().catch(() => {});
+  $('frame').style.display = 'block';
+  $('stage').classList.add('has-img');
+  $('stage-hint').style.display = 'none';
+  $('editor').style.display = 'none';
+  renderOverlay();
+  setEngineChips();
+}
+
+$('btn-pick').onclick = () => $('pick').click();
+$('pick').onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  await loadImage(bytes, file.type || 'image/png');
+  H.savePage(R.sha, R.mediaType, bytes).catch(() => {});
+  outLine($('read-out'), `page loaded: ${file.name} (${fmtMB(bytes.byteLength)})`, 'dim');
+};
+
+$('btn-ocr').onclick = async () => {
+  if (!R.bytes || !E.ready) return;
+  $('btn-ocr').disabled = true;
+  const readOut = $('read-out');
+  readOut.replaceChildren();
+  const done = await glue.ocrPage(R.bytes, (f) => {
+    if (f.type === 'phase') outLine(readOut, `» ${f.phase}`, 'dim');
+    else if (f.type === 'region') {
+      R.regions.push({ id: f.order + 1, bbox: f.bbox, category: f.category, model: f.text || '' });
+      outLine(readOut, `[${f.category || 'region'}] ${String(f.text || '').slice(0, 120)}`);
+      renderOverlay();
+    }
+    else if (f.type === 'error') outLine(readOut, f.error, 'err');
+  });
+  if (done.type === 'done') {
+    outLine(readOut, `done in ${done.elapsed_ms} ms — ${done.elements.length} regions, ${done.report.generated_tokens} tokens`);
+    H.savePage(R.sha, R.mediaType, R.bytes).catch(() => {});
+    saveLocalMeta();
+  }
+  $('btn-ocr').disabled = false;
+};
+
+// ---- library: the shared /ocr-read local store
+function renderLibrary() {
+  const rows = $('lib-rows');
+  rows.replaceChildren();
+  const docs = H.list();
+  $('lib-count').textContent = `${docs.length}`;
+  for (const d of docs) {
+    const row = document.createElement('div');
+    row.className = 'doc-row';
+    const name = document.createElement('span'); name.className = 'name';
+    name.textContent = `${d.sha.slice(0, 12)}…`;
+    const meta = document.createElement('span'); meta.className = 'meta';
+    const corrected = Object.keys(d.texts || {}).length;
+    meta.textContent = `${(d.regions || []).length} regions · ${corrected} corrected`;
+    const open = document.createElement('button'); open.className = 'btn'; open.textContent = 'Open';
+    open.onclick = () => openLocalDoc(d.sha);
+    const del = document.createElement('button'); del.className = 'btn'; del.textContent = 'Delete';
+    del.onclick = async () => { await H.remove(d.sha); renderLibrary(); renderTrainRows(); };
+    row.append(name, meta, open, del);
+    rows.append(row);
+  }
+}
+
+async function openLocalDoc(sha) {
+  const meta = H.get(sha);
+  const blob = await H.loadPage(sha).catch(() => null);
+  if (!meta || !blob) { status(`page bytes for ${sha.slice(0, 12)}… are gone`); return; }
+  await loadImage(new Uint8Array(await blob.arrayBuffer()), meta.mediaType || 'image/png', sha);
+  R.regions = (meta.regions || []).map((rg) => ({ ...rg }));
+  R.texts = Object.assign({}, meta.texts);
+  R.status = Object.assign({}, meta.status);
+  R.sources = Object.assign({}, meta.sources);
+  R.drafts = Object.assign({}, meta.drafts);
+  renderOverlay();
+  outLine($('read-out'), `opened local page ${sha.slice(0, 12)}… (${R.regions.length} regions)`, 'dim');
+}
+
+// ---- train
+const T = { sel: new Set() };
+
+function correctedDocs() {
+  return H.list().filter((d) => Object.keys(d.texts || {}).length > 0);
+}
+
+function renderTrainRows() {
+  const rows = $('train-rows');
+  rows.replaceChildren();
+  const docs = correctedDocs();
+  $('train-verdict').textContent = docs.length ? `${docs.length} CORRECTED PAGES` : 'NO CORRECTIONS YET';
+  $('train-verdict').className = docs.length ? 'chip green' : 'chip';
+  for (const d of docs) {
+    const row = document.createElement('label');
+    row.className = 'train-row';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = T.sel.has(d.sha);
+    cb.onchange = () => { cb.checked ? T.sel.add(d.sha) : T.sel.delete(d.sha); };
+    const name = document.createElement('span');
+    name.textContent = `${d.sha.slice(0, 12)}…`;
+    const meta = document.createElement('span'); meta.className = 'meta';
+    meta.textContent = `${Object.keys(d.texts || {}).length} corrected regions`;
+    row.append(cb, name, meta);
+    rows.append(row);
+  }
+  $('btn-train').disabled = !docs.length;
+}
+
+function drawLoss(losses) {
+  const cv = $('loss-canvas');
+  cv.style.display = 'block';
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (losses.length < 2) return;
+  const max = Math.max(...losses), min = Math.min(...losses);
+  ctx.strokeStyle = '#FF2D55';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  losses.forEach((l, i) => {
+    const x = 8 + (i / (losses.length - 1)) * (cv.width - 16);
+    const y = 8 + (1 - (l - min) / (max - min || 1)) * (cv.height - 16);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.stroke();
+}
+
+$('btn-train').onclick = async () => {
+  $('btn-train').disabled = true;
+  const trainOut = $('train-out');
+  trainOut.replaceChildren();
+  const selected = correctedDocs().filter((d) => !T.sel.size || T.sel.has(d.sha));
+  const losses = [];
+  let stepLine = null;
+  const done = await glue.trainStart(selected, (f) => {
+    if (f.type === 'train_begin') outLine(trainOut, `training on ${f.rows} corrected pages`, 'dim');
+    else if (f.type === 'step') {
+      losses.push(f.loss);
+      drawLoss(losses);
+      if (!stepLine) stepLine = outLine(trainOut, '');
+      stepLine.textContent = `step ${f.step}/${f.steps}  loss ${Number(f.loss).toFixed(6)}`;
+    }
+    else if (f.type === 'train_error') outLine(trainOut, f.error, 'err');
+  });
+  if (done.type === 'train_done') {
+    outLine(trainOut, `train done — final loss ${done.final_loss ?? losses.at(-1)}`);
+    renderAdapters();
+  }
+  $('btn-train').disabled = false;
+  renderTrainRows();
+};
+
+// ---- adapters
+async function renderAdapters() {
+  const rows = $('ad-rows');
+  rows.replaceChildren();
+  const adapters = await glue.adapterList();
+  $('ad-count').textContent = `${adapters.length}`;
+  for (const a of adapters) {
+    const row = document.createElement('div');
+    row.className = 'doc-row';
+    const name = document.createElement('span'); name.className = 'name';
+    name.textContent = a.name + (E.adapter === a.name ? '  · ACTIVE' : '');
+    const meta = document.createElement('span'); meta.className = 'meta';
+    meta.textContent = a.complete ? fmtMB(a.size) : 'incomplete pair';
+    const act = document.createElement('button'); act.className = 'btn';
+    act.textContent = E.adapter === a.name ? 'Reload' : 'Activate';
+    act.disabled = !a.complete || E.busy;
+    act.onclick = async () => {
+      status(`rebuilding engine with adapter ${a.name}…`);
+      const res = await initEngine(a.name);
+      status(res?.ok ? `adapter ${a.name} active` : `adapter activate failed: ${res?.error}`);
+    };
+    const del = document.createElement('button'); del.className = 'btn'; del.textContent = 'Delete';
+    del.onclick = async () => { await glue.adapterDelete(a.name); renderAdapters(); };
+    row.append(name, meta, act, del);
+    rows.append(row);
+  }
+}
+
+$('btn-ad-off').onclick = async () => {
+  status('rebuilding engine without adapter…');
+  const res = await initEngine(null);
+  status(res?.ok ? 'adapter deactivated' : `deactivate failed: ${res?.error}`);
+};
+
+$('btn-ad-import').onclick = () => {
+  if (!$('ad-name').value.trim()) { status('give the adapter a name first'); return; }
+  $('ad-files').click();
+};
+$('ad-files').onchange = async (e) => {
+  const files = [...e.target.files];
+  const cfg = files.find((f) => f.name.endsWith('.json'));
+  const st = files.find((f) => f.name.endsWith('.safetensors'));
+  if (!cfg || !st) { status('select both adapter_config.json and adapter_model.safetensors'); return; }
+  try {
+    await glue.adapterImport(
+      $('ad-name').value.trim(),
+      await cfg.text(),
+      new Uint8Array(await st.arrayBuffer()));
+    status(`adapter ${$('ad-name').value.trim()} imported into OPFS`);
+    renderAdapters();
+  } catch (err) {
+    status(`adapter import failed: ${err}`);
+  }
+};
+
+// ---- boot
+registerSw();
+refreshModelCard().then(probeGpu);
+renderLibrary();
+renderTrainRows();
+renderAdapters();
+setEngineChips();
+window.addEventListener('resize', renderOverlay);
+</script>
+</body>
+</html>

@@ -25,8 +25,8 @@ in
 
     address = lib.mkOption {
       type = lib.types.str;
-      default = "0.0.0.0";
-      description = "Listen address.";
+      default = "127.0.0.1";
+      description = "Listen address. Loopback by default; the service is meant to sit behind a same-host TLS proxy.";
     };
 
     port = lib.mkOption {
@@ -122,6 +122,19 @@ in
       '';
     };
 
+    codeTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        EnvironmentFile providing PORTAL_CODE_TOKEN=... Switches on the
+        ?intent=code lane and the model's patch tools: with the token, the
+        settings sheet reads and edits the portal's own sources as named
+        patches kept under stateDir, and the model may propose patches for
+        a person to switch on there. Needs stateDir. Unset leaves the
+        portal unable to change itself, which is the default.
+      '';
+    };
+
     speachesUrl = lib.mkOption {
       type = lib.types.str;
       default = "";
@@ -189,6 +202,16 @@ in
       '';
     };
 
+    tokencountPackage = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        The tokencount CLI the server counts context tokens with, handed
+        over as PORTAL_TOKENCOUNT. Null leaves the four-characters-a-token
+        estimate.
+      '';
+    };
+
     environment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -235,6 +258,9 @@ in
       // optionalNumEnv "PORTAL_VOICES_TTL" cfg.voicesTtl
       // optionalNumEnv "PORTAL_TOOL_DELTA_EVERY" cfg.toolDeltaEvery
       // optionalNumEnv "PORTAL_TOOL_HISTORY_BYTES" cfg.toolHistoryBytes
+      // lib.optionalAttrs (cfg.tokencountPackage != null) {
+        PORTAL_TOKENCOUNT = lib.getExe' cfg.tokencountPackage "tokencount";
+      }
       // cfg.environment;
 
       serviceConfig = {
@@ -242,10 +268,13 @@ in
         Restart = "on-failure";
         RestartSec = "5s";
         DynamicUser = true;
-        EnvironmentFile = lib.mkIf (cfg.agentKeyFile != null || cfg.adminTokenFile != null) (
-          lib.optional (cfg.agentKeyFile != null) cfg.agentKeyFile
-          ++ lib.optional (cfg.adminTokenFile != null) cfg.adminTokenFile
-        );
+        EnvironmentFile =
+          lib.mkIf (cfg.agentKeyFile != null || cfg.adminTokenFile != null || cfg.codeTokenFile != null)
+            (
+              lib.optional (cfg.agentKeyFile != null) cfg.agentKeyFile
+              ++ lib.optional (cfg.adminTokenFile != null) cfg.adminTokenFile
+              ++ lib.optional (cfg.codeTokenFile != null) cfg.codeTokenFile
+            );
 
         NoNewPrivileges = true;
         PrivateTmp = true;

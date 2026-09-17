@@ -89,7 +89,7 @@ export const DESCRIPTORS = {
     },
   },
   tmux_list: {
-    description: 'List the tmux panes on the bridge host, one per line: id (session:window.pane), size, current command and title. Use the id with tmux_read, tmux_run and tmux_send.',
+    description: 'List the tmux panes on the bridge host, one per line: id (session:window.pane), current command and where it is. Use the id with tmux_read, tmux_run, tmux_wait and tmux_send.',
     input_schema: { type: 'object', properties: {}, required: [] },
   },
   tmux_read: {
@@ -113,6 +113,19 @@ export const DESCRIPTORS = {
         timeout_s: { type: 'number', description: 'Seconds to wait for completion; default 300, max 600.' },
       },
       required: ['pane', 'cmd'],
+    },
+  },
+  tmux_wait: {
+    description: 'Wait until a pattern appears on a tmux pane screen, then return the pane tail. For a command already started with tmux_send, or a long job whose completion prints a known line. The pane echoes what was typed, so pick a marker that is not in the command itself. Times out as an error with the tail so far.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        pane: { type: 'string', description: 'Pane id from tmux_list.' },
+        marker: { type: 'string', description: 'Extended regular expression to wait for on the screen.' },
+        timeout_s: { type: 'number', description: 'Seconds to wait; default 300, max 600.' },
+        lines: { type: 'number', description: 'How many lines of tail to return; default 20.' },
+      },
+      required: ['pane', 'marker'],
     },
   },
   tmux_send: {
@@ -142,6 +155,22 @@ export const DESCRIPTORS = {
       required: ['pane', 'prompt'],
     },
   },
+  codex_list: {
+    description: 'List the panes on the bridge host that are running Codex, one per line: pane id, state (idle, busy, or prompt -- blocked on its own permission dialog), working directory and the pane process. Panes are classified by what is on their screen, so a session reached over ssh or running in a sandbox is found too. Use the id with codex_ask.',
+    input_schema: { type: 'object', properties: {}, required: [] },
+  },
+  codex_ask: {
+    description: 'Send a prompt to another Codex session running in a tmux pane and wait for its answer. The pane must be idle; a busy or dialog-blocked one is refused rather than typed into. The reply is what appeared on the pane screen after the prompt -- Only the visible screen is returned; output that scrolled away is unavailable. Existing drafts, busy sessions, and approval dialogs are refused.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        pane: { type: 'string', description: 'Pane id from codex_list.' },
+        prompt: { type: 'string', description: 'The prompt to send; may span several lines.' },
+        timeout_s: { type: 'number', description: 'Seconds to wait for the answer; default 300, max 600.' },
+      },
+      required: ['pane', 'prompt'],
+    },
+  },
   agent_run: {
     description: 'Run a named coding agent configured on the bridge side (see the bridge --agents file) with a prompt, non-interactively, and return its captured output capped at 100KB. A non-zero exit comes back as an error with the same output.',
     input_schema: {
@@ -157,13 +186,18 @@ export const DESCRIPTORS = {
 };
 
 export function hello(root, runners) {
+  // A runner outside DESCRIPTORS (a forwarded MCP tool) carries its own.
+  const own = Object.entries(runners)
+    .filter(([name, r]) => !DESCRIPTORS[name] && r && r.descriptor)
+    .map(([, r]) => r.descriptor);
   return Object.keys(DESCRIPTORS)
     .filter((name) => runners[name])
     .map((name) => ({
       name,
       description: DESCRIPTORS[name].description,
       input_schema: DESCRIPTORS[name].input_schema,
-    }));
+    }))
+    .concat(own);
 }
 
 export function listing(names) {

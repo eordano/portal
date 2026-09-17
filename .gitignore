@@ -5,3 +5,9 @@ __pycache__/
 *.pyc
 node_modules/
 .DS_Store
+static/ocr-web/nv_ocr_web.js
+static/ocr-web/nv_ocr_web_bg.wasm
+.env
+*.db
+*.db-wal
+*.db-shm

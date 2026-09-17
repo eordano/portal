@@ -13,27 +13,19 @@ from unittest import mock
 import websockets
 
 import fakes
-from fakes import (FakeHTTPS, PortalServer, collect_until_any, drain_for,
-                   eventually, open_chat, recv_json)
+from fakes import anthropic_text_stream, final, kinds, text_stream
+from fakes import (PortalServer, collect_until_any, open_chat, recv_json)
 
 import server
 
-from test_chat import anthropic_text_stream, final, kinds, text_stream
 
 
-class ServerCase(unittest.IsolatedAsyncioTestCase):
+class ServerCase(fakes.AgentCase):
+    ENV = dict(SPEACHES_WS='')
+
     async def asyncSetUp(self):
-        fakes.reset_rooms()
+        await super().asyncSetUp()
         server.ADMIN_OBSERVERS.clear()
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.env = mock.patch.multiple(
-            server, AGENT_API='openai', AGENT_HOST='llm.test', AGENT_MODEL='m',
-            AGENT_KEY='k', AGENT_STREAM=True, SPEACHES_WS='')
-        self.env.start()
-        self.addCleanup(self.env.stop)
 
 
 class OriginTest(ServerCase):

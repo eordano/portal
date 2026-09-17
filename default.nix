@@ -5,6 +5,7 @@
   nodejs,
   makeWrapper,
   defaultServer ? null,
+  ocrWeb ? null,
 }:
 let
   pythonEnv = python3.withPackages (ps: [ ps.websockets ]);
@@ -13,9 +14,17 @@ stdenvNoCC.mkDerivation {
   pname = "portal";
   version = "0.1.0";
 
-  src = builtins.path {
-    path = ./.;
-    name = "portal-src";
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./server.py
+      ./portal_mcp.py
+      ./tui.py
+      ./trajectory.py
+      ./static
+      ./tests-node
+      ./wire
+    ];
   };
 
   nativeBuildInputs = [ makeWrapper ];
@@ -31,7 +40,9 @@ stdenvNoCC.mkDerivation {
       echo 'browser speech APIs are forbidden: TTS/ASR must come from the /realtime upstream' >&2
       exit 1
     fi
-    ${nodejs}/bin/node --test tests-node/bridge.test.mjs tests-node/frames.test.mjs
+    ${nodejs}/bin/node --test tests-node/bridge.test.mjs tests-node/frames.test.mjs \
+      tests-node/mcp.test.mjs tests-node/chat-render.test.mjs \
+      tests-node/ocr-history.test.mjs tests-node/ocr-web-glue.test.mjs
     runHook postCheck
   '';
 
@@ -40,6 +51,9 @@ stdenvNoCC.mkDerivation {
 
     mkdir -p $out/share/portal
     cp -r static/. $out/share/portal/
+    ${lib.optionalString (ocrWeb != null)
+      "install -Dm444 -t $out/share/portal/ocr-web ${ocrWeb}/nv_ocr_web.js ${ocrWeb}/nv_ocr_web_bg.wasm"
+    }
     install -Dm444 server.py $out/libexec/portal/server.py
     install -Dm444 trajectory.py $out/libexec/portal/trajectory.py
     install -Dm444 tui.py $out/libexec/portal/tui.py
@@ -47,7 +61,8 @@ stdenvNoCC.mkDerivation {
 
     makeWrapper ${pythonEnv}/bin/python $out/bin/portal-server \
       --add-flags $out/libexec/portal/server.py \
-      --set-default PORTAL_STATIC_DIR $out/share/portal
+      --set-default PORTAL_STATIC_DIR $out/share/portal \
+      --set-default PORTAL_NODE ${lib.getExe nodejs}
 
     makeWrapper ${pythonEnv}/bin/python $out/bin/portal-mcp \
       --add-flags $out/libexec/portal/portal_mcp.py \

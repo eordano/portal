@@ -9,14 +9,14 @@ from datetime import datetime
 from unittest import mock
 
 import fakes
-from fakes import (TURN_DONE, FakeSpeaches, PortalServer, collect_until_any, disk_bytes,
+from fakes import kinds, says, spoken_texts, tool_stream
+from fakes import (TURN_DONE, PortalServer, collect_until_any, disk_bytes,
                    open_chat, tool_results)
 
 import server
 import trajectory
 
-from test_chat import kinds
-from test_meta import MetaCase, says, spoken_texts, tool_stream
+from test_meta import MetaCase
 
 
 class BrokenStore:
@@ -28,7 +28,7 @@ class BrokenStore:
 class NowTest(MetaCase):
     async def test_now_returns_a_plausible_timestamp_without_broadcasting(self):
         self.fake.push_sse(tool_stream([("c1", "now", {})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames, _ = await self.run_turn('nw1')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -39,24 +39,25 @@ class NowTest(MetaCase):
         self.assertIn(t.strftime('%A'), res['preview'])
         self.assertIn('ISO ' + t.isoformat(timespec='seconds')[:11],
                       res['preview'])
-        self.assertEqual(says(frames), [], 'pure result, nothing broadcast')
+        self.assertEqual(says(frames), ['Done.'],
+                         'a pure result: only the scripted say is broadcast')
 
 
 class ReminderTest(MetaCase):
     async def reminder_turn(self, room, args):
         self.fake.push_sse(tool_stream([("c1", "set_reminder", args)]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
-        async with FakeSpeaches() as speaches, PortalServer() as portal:
-            with mock.patch.object(server, 'SPEACHES_WS', speaches.url):
-                chat = await open_chat(portal, room)
-                audio = await self.open_audio(portal, speaches, room)
-                await chat.send(json.dumps({"t": "chat", "text": "remind me"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                frames += await fakes.drain_for(chat, 1.0)
-                await fakes.drain_for(audio, 0.5)
-                await audio.close()
-                await chat.close()
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}),
+                                        ("c2", "end_turn", {})]))
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, room)
+            audio = await self.open_audio(portal, speaches, room)
+            await chat.send(json.dumps({"t": "chat", "text": "remind me"}))
+            frames = await collect_until_any(chat,
+                                             TURN_DONE)
+            frames += await fakes.drain_for(chat, 1.0)
+            await fakes.drain_for(audio, 0.5)
+            await audio.close()
+            await chat.close()
         return frames, speaches.events
 
     async def test_a_minutes_reminder_fires_as_a_say_and_is_spoken(self):
@@ -142,7 +143,7 @@ class TurnDetectionTest(MetaCase):
         self.fake.push_sse(tool_stream([("c1", "set_turn_detection",
                                          {"silence_ms": 9999,
                                           "threshold": 0.9})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames, events = await self.run_turn('td1')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -161,7 +162,7 @@ class TurnDetectionTest(MetaCase):
 
     async def test_unusable_input_is_a_tool_error_that_changes_nothing(self):
         self.fake.push_sse(tool_stream([("c1", "set_turn_detection", {})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames, events = await self.run_turn('td2')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -177,7 +178,7 @@ class HoldResumeTest(MetaCase):
     async def test_hold_then_resume_flips_auto_and_broadcasts_each_flip(self):
         self.fake.push_sse(tool_stream([("c1", "hold", {})]))
         self.fake.push_sse(tool_stream([("c2", "resume", {})]))
-        self.fake.push_sse(tool_stream([("c3", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c3s", "say", {"text": "Done."}), ("c3", "end_turn", {})]))
         frames, _ = await self.run_turn('hr1')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -189,7 +190,7 @@ class HoldResumeTest(MetaCase):
 
     async def test_hold_alone_leaves_auto_off(self):
         self.fake.push_sse(tool_stream([("c1", "hold", {})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames, _ = await self.run_turn('hr2')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -200,7 +201,7 @@ class HoldResumeTest(MetaCase):
 class ChimeTest(MetaCase):
     async def test_chime_broadcasts_the_frame_and_reports(self):
         self.fake.push_sse(tool_stream([("c1", "chime", {})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames, _ = await self.run_turn('ch1')
 
         self.assertNotIn('chat_err', kinds(frames))

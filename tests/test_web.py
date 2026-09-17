@@ -18,13 +18,12 @@ import unittest
 from unittest import mock
 from urllib.parse import quote
 
-import fakes
+from fakes import kinds, tool_stream
 from fakes import tool_results
 
 import server
 
-from test_chat import kinds
-from test_meta import MetaCase, tool_stream
+from test_meta import MetaCase
 
 
 class FakeProxy:
@@ -218,7 +217,8 @@ class WebCase(MetaCase):
     async def web_turn(self, room, calls, proxy, key=''):
         for call in calls:
             self.fake.push_sse(tool_stream([call]))
-        self.fake.push_sse(tool_stream([("cend", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("csay", "say", {"text": "Done."}),
+                                        ("cend", "end_turn", {})]))
         with mock.patch.multiple(server, FETCH_PROXY=proxy.url,
                                  KAGI_KEY=key):
             frames, _ = await self.run_turn(room)
@@ -235,13 +235,15 @@ class OfferTest(WebCase):
                    for t in self.fake.requests[0]['payload']['tools']]
         self.assertEqual(offered,
                          [t['name'] for t in server.META_TOOLS]
-                         + ['web_search', 'fetch_url'])
+                         + ['web_search', 'fetch_url', 'spawn_agents'],
+                         'web tools are something to delegate, so '
+                         'spawn_agents rides behind them')
         system = self.fake.requests[0]['payload']['messages'][0]['content']
         self.assertIn('web_search', system)
         self.assertIn('fetch_url', system)
 
     async def test_unconfigured_turns_offer_no_web_tools(self):
-        self.fake.push_sse(tool_stream([("cend", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("cends", "say", {"text": "Done."}), ("cend", "end_turn", {})]))
         with mock.patch.multiple(server, FETCH_PROXY='', KAGI_KEY='k'):
             frames, _ = await self.run_turn('wo2')
         self.assertNotIn('chat_err', kinds(frames))
@@ -486,7 +488,7 @@ class WebSearchTest(WebCase):
         the name is not offered and a call to it anyway falls through to the
         bridge path."""
         self.fake.push_sse(tool_stream([("c1", "web_search", {"query": "q"})]))
-        self.fake.push_sse(tool_stream([("cend", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("cends", "say", {"text": "Done."}), ("cend", "end_turn", {})]))
         with FakeProxy() as proxy:
             with mock.patch.multiple(server, FETCH_PROXY=proxy.url,
                                      KAGI_KEY=''):
@@ -495,7 +497,8 @@ class WebSearchTest(WebCase):
         self.assertNotIn('chat_err', kinds(frames))
         res = tool_results(frames, 'web_search')[0]
         self.assertFalse(res['ok'])
-        self.assertIn('No console bridge', tool_content('ws4', 'c1'))
+        self.assertIn('web_search is not a tool offered', tool_content('ws4', 'c1'),
+                      'an unoffered tool is refused before the bridge, with the reason')
 
 
 if __name__ == '__main__':

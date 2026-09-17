@@ -8,48 +8,36 @@ import unittest
 from unittest import mock
 
 import fakes
-from fakes import (TURN_DONE, FakeHTTPS, FakeSpeaches, PortalServer, collect_until_any,
+from fakes import anthropic_stream, final, kinds, text_stream, tool_stream
+from fakes import (TURN_DONE, PortalServer, collect_until_any,
                    disk_bytes, eventually, open_chat, tool_results)
 
 import server
 import trajectory
 
-from test_chat import final, kinds, text_stream
-from test_meta import anthropic_stream, tool_stream
 
 
-class TrajectoryCase(unittest.IsolatedAsyncioTestCase):
+class TrajectoryCase(fakes.AgentCase):
+    ENV = dict(SPEAK_MIN_CHARS=10, META_ON=True, SPEACHES_WS='')
+
     async def asyncSetUp(self):
-        fakes.reset_rooms()
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.env = mock.patch.multiple(
-            server, AGENT_API='openai', AGENT_HOST='llm.test', AGENT_MODEL='m',
-            AGENT_KEY='k', AGENT_STREAM=True, SPEAK_MIN_CHARS=10, META_ON=True,
-            SPEACHES_WS='')
-        self.env.start()
-        self.addCleanup(self.env.stop)
+        await super().asyncSetUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = trajectory.Store(self.tmp.name)
-        self.traj = mock.patch.object(server, 'TRAJECTORY', self.store)
-        self.traj.start()
-        self.addCleanup(self.traj.stop)
+        self.traj = self.patch_env(TRAJECTORY=self.store)
 
     async def meta_turn(self, room, text='hi'):
-        async with FakeSpeaches() as speaches, PortalServer() as portal:
-            with mock.patch.object(server, 'SPEACHES_WS', speaches.url):
-                chat = await open_chat(portal, room)
-                audio = await portal.connect('audio', room)
-                await speaches.take_type('session.update')
-                await chat.send(json.dumps({"t": "chat", "text": text}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                await fakes.drain_for(audio, 0.3)
-                await audio.close()
-                await chat.close()
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, room)
+            audio = await portal.connect('audio', room)
+            await speaches.take_type('session.update')
+            await chat.send(json.dumps({"t": "chat", "text": text}))
+            frames = await collect_until_any(chat,
+                                             TURN_DONE)
+            await fakes.drain_for(audio, 0.3)
+            await audio.close()
+            await chat.close()
         return frames
 
     async def plain_turn(self, room, text='hi'):
@@ -166,7 +154,7 @@ class RememberRecallTest(TrajectoryCase):
     async def test_remember_then_recall_round_trip(self):
         self.fake.push_sse(tool_stream(
             [("c1", "remember", {"text": "The user's cat is Ada."})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames = await self.meta_turn('rr1')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -176,7 +164,7 @@ class RememberRecallTest(TrajectoryCase):
         self.assertEqual(res[0]['preview'], 'remembered')
 
         self.fake.push_sse(tool_stream([("c3", "recall", {"query": "cat"})]))
-        self.fake.push_sse(tool_stream([("c4", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c4s", "say", {"text": "Done."}), ("c4", "end_turn", {})]))
         frames2 = await self.meta_turn('rr1', text='what was my cat called')
 
         self.assertNotIn('chat_err', kinds(frames2))
@@ -201,7 +189,7 @@ class RememberRecallTest(TrajectoryCase):
 
     async def test_a_remember_without_text_is_a_tool_error(self):
         self.fake.push_sse(tool_stream([("c1", "remember", {})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames = await self.meta_turn('rr3')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -250,7 +238,7 @@ class CompactTest(TrajectoryCase):
             'cp1', [text_stream(['Answer %d.' % i]) for i in range(3)])
         self.fake.push_sse(tool_stream(
             [("c1", "compact", {"summary": self.SUMMARY, "keep_last": 2})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames = await self.meta_turn('cp1', text='tidy up')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -258,22 +246,19 @@ class CompactTest(TrajectoryCase):
         self.assertTrue(res['ok'])
         self.assertIn('compacted 4 messages', res['preview'])
         history = server.ROOMS['cp1'].history
-        self.assertEqual(history[0], {
-            "role": "user",
-            "content": ("[conversation summary] " + self.SUMMARY
-                        + "\n\nquestion 2")},
-            'the summary folds into the first surviving user message: an '
-            'assistant-first history is a 400 on the real Anthropic API')
-        survivor = dict(history[1])
-        self.assertTrue(survivor.pop("tag", None),
-                        'a surviving final keeps its replay tag')
-        self.assertEqual(survivor,
-                         {"role": "assistant", "content": "Answer 2."})
+        merged = ("[conversation summary] " + self.SUMMARY
+                  + "\n\nquestion 1\n\nquestion 2\n\ntidy up")
+        self.assertEqual(history[0], {"role": "user", "content": merged,
+                                      "summary": self.SUMMARY},
+            "the summary and the user's last keep_last messages become one "
+            "user entry, merged with this turn's message: an assistant-first "
+            "history is a 400 on the real Anthropic API")
+        self.assertEqual(history[1]['role'], 'assistant',
+                         'the compact call itself is the next entry')
         flat = json.dumps(history)
         self.assertNotIn('question 0', flat)
         self.assertNotIn('Answer 1.', flat)
-        self.assertIn('tidy up', flat,
-                      "this turn's user message stays intact")
+        self.assertNotIn('Answer 2.', flat, 'replies fold into the summary')
         compacts = "SELECT text FROM events WHERE kind = 'compact'"
         await eventually(lambda: self.db_rows(compacts))
         self.assertEqual(self.db_rows(compacts), [(self.SUMMARY,)])
@@ -283,9 +268,7 @@ class CompactTest(TrajectoryCase):
         self.assertNotIn('chat_err', kinds(frames2))
         self.assertEqual(final(frames2), 'Sure thing.')
         msgs = self.fake.requests[-1]['payload']['messages']
-        self.assertEqual(msgs[1]['content'],
-                         '[conversation summary] ' + self.SUMMARY
-                         + '\n\nquestion 2')
+        self.assertEqual(msgs[1]['content'], merged)
 
     async def test_compact_keeps_the_anthropic_shape_valid(self):
         with mock.patch.object(server, 'AGENT_API', 'anthropic'):
@@ -296,6 +279,7 @@ class CompactTest(TrajectoryCase):
             self.fake.push_sse(anthropic_stream(
                 [("t1", "compact",
                   {"summary": self.SUMMARY, "keep_last": 2}),
+                 ("t1s", "say", {"text": "Done."}),
                  ("t2", "end_turn", {})]))
             frames = await self.meta_turn('cp2', text='tidy up')
             self.assertNotIn('chat_err', kinds(frames))
@@ -328,7 +312,7 @@ class CompactTest(TrajectoryCase):
     async def test_compact_on_a_short_history_is_a_no_op(self):
         self.fake.push_sse(tool_stream(
             [("c1", "compact", {"summary": "Nothing yet."})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames = await self.meta_turn('cp3')
 
         self.assertNotIn('chat_err', kinds(frames))
@@ -344,7 +328,7 @@ class HashedRoomTest(TrajectoryCase):
         room = 'sekrit-magnolia-9931'
         self.fake.push_sse(tool_stream(
             [("c1", "remember", {"text": "a fact"})]))
-        self.fake.push_sse(tool_stream([("c2", "end_turn", {})]))
+        self.fake.push_sse(tool_stream([("c2s", "say", {"text": "Done."}), ("c2", "end_turn", {})]))
         frames = await self.meta_turn(room)
 
         self.assertNotIn('chat_err', kinds(frames))

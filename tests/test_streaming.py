@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from fakes import FakeHTTPS, openai_chunk, sse_body
+from fakes import HttpCase, openai_chunk, sse_body
 
 import server
 
@@ -67,12 +67,7 @@ ANTHROPIC_PING_AND_EMPTY_TOOL = [
 ]
 
 
-class PostSseTest(unittest.TestCase):
-    def setUp(self):
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
+class PostSseTest(HttpCase):
 
     def drain(self, host='llm.test', path='/v1/x'):
         return list(server._post_sse(host, path, {"a": 1}, {}))
@@ -131,13 +126,8 @@ class PostSseTest(unittest.TestCase):
         self.assertEqual(req['payload'], {"a": 1})
 
 
-class OpenAiStreamTest(unittest.TestCase):
-    def setUp(self):
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.backend = server.OpenAIBackend()
+class OpenAiStreamTest(HttpCase):
+    BACKEND = server.OpenAIBackend
 
     def test_parallel_tool_calls_reassemble_to_the_recorded_message(self):
         self.fake.push_sse(INTERLEAVED_OPENAI_CHUNKS)
@@ -193,13 +183,8 @@ class OpenAiStreamTest(unittest.TestCase):
         self.assertIs(self.fake.requests[0]['payload']['stream'], True)
 
 
-class AnthropicStreamTest(unittest.TestCase):
-    def setUp(self):
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.backend = server.AnthropicBackend()
+class AnthropicStreamTest(HttpCase):
+    BACKEND = server.AnthropicBackend
 
     def test_ping_is_ignored_and_a_no_argument_tool_becomes_empty_input(self):
         self.fake.push_sse(ANTHROPIC_PING_AND_EMPTY_TOOL)
@@ -394,17 +379,11 @@ ANTHROPIC_TWO_THOUGHTS = [
 ]
 
 
-class AnthropicThinkingTest(unittest.TestCase):
+class AnthropicThinkingTest(HttpCase):
     """Reasoning is a third stream alongside the answer text and the tool
     arguments: it must reach on_think, stay out of on_delta, and survive into
     the assistant block that goes back into history."""
-
-    def setUp(self):
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.backend = server.AnthropicBackend()
+    BACKEND = server.AnthropicBackend
 
     def test_thinking_deltas_are_keyed_per_block_and_never_reach_on_delta(self):
         self.fake.push_sse(ANTHROPIC_TWO_THOUGHTS)
@@ -477,16 +456,10 @@ class AnthropicThinkingTest(unittest.TestCase):
         self.assertEqual(out['text'], 'Hello.')
 
 
-class OpenAiReasoningTest(unittest.TestCase):
+class OpenAiReasoningTest(HttpCase):
     """An OpenAI-shaped reasoning model sends its thinking unasked, on a field
     beside the content. It goes to the reader and never back into history."""
-
-    def setUp(self):
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.backend = server.OpenAIBackend()
+    BACKEND = server.OpenAIBackend
 
     def test_reasoning_content_reaches_on_think_and_not_the_answer(self):
         self.fake.push_sse([
@@ -525,6 +498,34 @@ class OpenAiReasoningTest(unittest.TestCase):
         self.assertEqual(out['thinking'], 'working')
         self.assertEqual(out['assistant'], {"role": "assistant",
                                             "content": "answer"})
+
+    def test_laguna_reasoning_survives_tool_rounds_and_later_user_turns(self):
+        for field in ('reasoning_content', 'reasoning'):
+            with self.subTest(field=field):
+                self.fake.push_sse([
+                    openai_chunk({field: 'Search completed; next read the matching file.'}),
+                    openai_chunk({'content': 'Found the file.'}),
+                    openai_chunk({}, finish_reason='stop'),
+                ])
+                out = self.backend.call('sys', [], None, '', 'llm.decent.dev',
+                                        'llm-default', lambda p: None)
+                self.assertEqual(out['assistant']['reasoning_content'],
+                                 'Search completed; next read the matching file.')
+                history = [out['assistant'], {'role': 'user', 'content': 'Continue.'}]
+                self.fake.push_sse([openai_chunk({'content': 'Continuing.'}),
+                                    openai_chunk({}, finish_reason='stop')])
+                self.backend.call('sys', server.wire_history(history), None, '',
+                                  'llm.decent.dev', 'llm-default', lambda p: None)
+                sent = self.fake.requests[-1]['payload']['messages'][1]
+                self.assertEqual(sent['reasoning_content'], out['thinking'])
+                self.assertEqual(sent['content'], 'Found the file.')
+                self.fake.push_sse([openai_chunk({'content': 'Other provider.'}),
+                                    openai_chunk({}, finish_reason='stop')])
+                self.backend.call('sys', server.wire_history(history), None, '',
+                                  'llm.test', 'other-model', lambda p: None)
+                self.assertNotIn('reasoning_content',
+                                 self.fake.requests[-1]['payload']['messages'][1])
+                self.assertIn('reasoning_content', history[0])
 
     def test_no_thinking_request_field_is_sent_to_an_openai_host(self):
         """Portal points at arbitrary OpenAI-shaped servers; a reasoning

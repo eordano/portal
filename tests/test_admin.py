@@ -11,13 +11,13 @@ from unittest import mock
 import websockets
 
 import fakes
-from fakes import (TURN_DONE, FakeHTTPS, PortalServer, attach_bridge, collect_until_any,
+from fakes import final, kinds, text_stream
+from fakes import (TURN_DONE, PortalServer, attach_bridge, collect_until_any,
                    drain_for, eventually, open_chat, recv_json)
 
 import server
 import tui
 
-from test_chat import final, kinds, text_stream
 
 
 async def open_admin(portal):
@@ -41,20 +41,12 @@ async def activity_until(ws, kind, timeout=5.0):
             return out
 
 
-class AdminCase(unittest.IsolatedAsyncioTestCase):
+class AdminCase(fakes.AgentCase):
+    ENV = dict(SPEACHES_WS='', ADMIN_SNAPSHOT_EVERY=0.2)
+
     async def asyncSetUp(self):
-        fakes.reset_rooms()
+        await super().asyncSetUp()
         server.ADMIN_OBSERVERS.clear()
-        self.fake = FakeHTTPS()
-        self.patcher = self.fake.patch()
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.env = mock.patch.multiple(
-            server, AGENT_API='openai', AGENT_HOST='llm.test', AGENT_MODEL='m',
-            AGENT_KEY='k', AGENT_STREAM=True, SPEACHES_WS='',
-            ADMIN_SNAPSHOT_EVERY=0.2)
-        self.env.start()
-        self.addCleanup(self.env.stop)
 
 
 class LoopbackOnlyTest(AdminCase):
@@ -74,7 +66,7 @@ class LoopbackOnlyTest(AdminCase):
             return types.SimpleNamespace(remote_address=addr)
         self.assertTrue(server.admin_peer_ok(peer(('127.0.0.1', 55555))))
         self.assertTrue(server.admin_peer_ok(peer(('::1', 55555, 0, 0))))
-        self.assertFalse(server.admin_peer_ok(peer(('192.168.0.9', 55555))))
+        self.assertFalse(server.admin_peer_ok(peer(('192.168.1.9', 55555))))
         self.assertFalse(server.admin_peer_ok(peer(('100.100.100.100', 55555))))
         self.assertFalse(server.admin_peer_ok(peer(None)))
 
