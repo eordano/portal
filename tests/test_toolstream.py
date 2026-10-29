@@ -9,7 +9,7 @@ from unittest import mock
 import fakes
 from fakes import final, kinds, text_stream, tool_stream
 from fakes import (TURN_DONE, FakeHTTPS, PortalServer, attach_bridge, collect_until_any,
-                   drain_for, open_chat, openai_chunk, recv_json,
+                   drain_for, finish_turn, open_chat, openai_chunk, recv_json,
                    serve_tool_calls)
 
 import server
@@ -231,9 +231,7 @@ class ToolDeltaTest(ChatCase):
             bridge = await attach_bridge(portal, 'td1', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         for name, full in (('read_file', '{"path": "a.txt"}'),
@@ -275,9 +273,7 @@ class ToolDeltaTest(ChatCase):
             bridge = await attach_bridge(portal, 'td3', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read both"}))
             await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         by_id = {}
@@ -300,9 +296,7 @@ class ToolDeltaTest(ChatCase):
             bridge = await attach_bridge(portal, 'td2', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(tool_results(frames),
@@ -317,9 +311,7 @@ class ToolDeltaTest(ChatCase):
             bridge = await attach_bridge(portal, 'td4', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             await serve_tool_calls(bridge, 2, reply='x' * 400)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         results = tool_results(frames)
@@ -343,9 +335,7 @@ class ToolDeltaTest(ChatCase):
                 bridge = await attach_bridge(portal, 'td5', chat)
                 await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
                 await serve_tool_calls(bridge, 2, reply='y' * 400)
-                frames = await collect_until_any(chat, TURN_DONE)
-                await bridge.close()
-                await chat.close()
+                frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         texts = [f['text'] for f in frames if f.get('t') == 'tool_result']

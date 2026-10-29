@@ -10,16 +10,17 @@ kotlin {
 
 android {
     namespace = "dev.decent.rock"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "dev.decent.rock"
         minSdk = 34
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.1"
-        // The one thing the app knows: where Portal is.
-        buildConfigField("String", "PORTAL_URL", "\"https://portal.decent.dev\"")
+        versionCode = 4
+        versionName = "0.2.2"
+        // The one thing the app knows: where Portal is ($PORTAL_URL at build time).
+        val portalUrl = System.getenv("PORTAL_URL") ?: "https://portal.example.org"
+        buildConfigField("String", "PORTAL_URL", "\"$portalUrl\"")
     }
 
     signingConfigs {

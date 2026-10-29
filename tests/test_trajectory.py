@@ -10,7 +10,7 @@ from unittest import mock
 import fakes
 from fakes import anthropic_stream, final, kinds, text_stream, tool_stream
 from fakes import (TURN_DONE, PortalServer, collect_until_any,
-                   disk_bytes, eventually, open_chat, tool_results)
+                   disk_bytes, eventually, finish_turn, open_chat, tool_results)
 
 import server
 import trajectory
@@ -44,8 +44,7 @@ class TrajectoryCase(fakes.AgentCase):
         async with PortalServer() as portal:
             chat = await open_chat(portal, room)
             await chat.send(json.dumps({"t": "chat", "text": text}))
-            frames = await collect_until_any(chat, TURN_DONE)
-            await chat.close()
+            frames = await finish_turn(chat)
         return frames
 
     # The store creates its schema lazily, on its first write, in a worker

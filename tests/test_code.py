@@ -647,13 +647,14 @@ class CodeProtocolTest(unittest.TestCase):
         self.assertNotIn('tool_calls entry', code)
 
     def test_json_protocol_profile_and_override(self):
-        with mock.patch.object(server, 'CODE_PROTOCOL', 'auto'):
-            self.assertTrue(server.json_code_protocol('llm.decent.dev'))
+        gw = mock.patch.object(server, 'SPEACHES_HOSTS', frozenset({'gateway.test'}))
+        with gw, mock.patch.object(server, 'CODE_PROTOCOL', 'auto'):
+            self.assertTrue(server.json_code_protocol('gateway.test'))
             self.assertFalse(server.json_code_protocol('another.example'))
         with mock.patch.object(server, 'CODE_PROTOCOL', 'json'):
             self.assertTrue(server.json_code_protocol('another.example'))
-        with mock.patch.object(server, 'CODE_PROTOCOL', 'tools'):
-            self.assertFalse(server.json_code_protocol('llm.decent.dev'))
+        with gw, mock.patch.object(server, 'CODE_PROTOCOL', 'tools'):
+            self.assertFalse(server.json_code_protocol('gateway.test'))
 
     def test_code_history_preserves_requests_results_and_invalid_argument_evidence(self):
         history = [{'role': 'user', 'content': 'Keep this instruction.'},
@@ -674,9 +675,9 @@ class CodeProtocolTest(unittest.TestCase):
         source = '1:abc|first\n2:def|second'
         history = [{'role': 'user', 'content': [{'type': 'text', 'text': 'Keep this request.'}, picture]},
                    {'role': 'tool', 'content': source}]
-        with fake.patch():
+        with fake.patch(), mock.patch.object(server, 'SPEACHES_HOSTS', frozenset({'gateway.test'})):
             result = server.OpenAIBackend().call_code('Keep this system instruction.', history,
-                self.tools, '', 'llm.decent.dev', 'llm-default')
+                self.tools, '', 'gateway.test', 'llm-default')
         payload = fake.requests[0]['payload']
         self.assertIn('Keep this system instruction.', payload['messages'][0]['content'])
         body = payload['messages'][1]['content']

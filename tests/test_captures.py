@@ -8,7 +8,7 @@ from unittest import mock
 from fakes import text_stream, tool_stream
 import fakes
 from fakes import (TURN_DONE, PortalServer, collect_until_any, drain_for,
-                   open_chat, tool_results)
+                   finish_turn, open_chat, tool_results)
 
 import server
 
@@ -99,8 +99,7 @@ class CaptureTurnTest(ChatCase):
     async def chat(self, portal, room, body):
         ws = await open_chat(portal, room)
         await ws.send(json.dumps({"t": "chat", **body}))
-        frames = await collect_until_any(ws, TURN_DONE)
-        await ws.close()
+        frames = await finish_turn(ws)
         return frames
 
     async def test_image_mode_sends_the_picture_to_the_model(self):

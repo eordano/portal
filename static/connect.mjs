@@ -41,9 +41,9 @@ Permissions and operation:
   -h, --help         Print this help and exit without connecting.
 
 Examples:
-  portal --server wss://portal.decent.dev --room YOUR_PRIVATE_ROOM --root .
-  portal --server wss://portal.decent.dev --room YOUR_PRIVATE_ROOM --tmux --codex --claude
-  portal --agents ./agents.json --mcp 'docs=npx -y some-mcp-server'
+  portal --server wss://portal.example.org --room YOUR_PRIVATE_ROOM --root .
+  portal --server wss://portal.example.org --room YOUR_PRIVATE_ROOM --tmux --codex --claude
+  portal --agents ./agents.json --mcp 'docs=pnpm dlx some-mcp-server@1.2.3'
 
 Agent file example:
   {"reviewer":{"argv":["claude","-p","{prompt}"]}}
@@ -348,6 +348,21 @@ let retryMs = RETRY_MIN_MS;
 let openedAt = 0;
 let flaps = 0;
 
+const INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md'];
+const INSTRUCTIONS_MAX_CHARS = 20000;
+
+function projectInstructions() {
+  for (const name of INSTRUCTION_FILES) {
+    try {
+      let text = fs.readFileSync(confine(name), 'utf8');
+      const include = text.trim().match(/^@(\S+)$/);
+      if (include) text = fs.readFileSync(confine(include[1]), 'utf8');
+      if (text.trim()) return { file: name, text: text.slice(0, INSTRUCTIONS_MAX_CHARS) };
+    } catch {}
+  }
+  return null;
+}
+
 function connect() {
   const ws = new WebSocket(url);
   ws.addEventListener('open', () => {
@@ -361,6 +376,7 @@ function connect() {
       write: WRITE,
       caps: CAPS,
       tools: hello(ROOT, TOOLS),
+      instructions: projectInstructions(),
     }));
   });
   ws.addEventListener('message', (e) => {

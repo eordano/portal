@@ -609,6 +609,7 @@
     <button class="icon" id="camera" aria-label="Camera" title="Camera"><svg viewBox="0 0 24 24"><path d="M3.8 7.6h3L8.2 5.4h7.6l1.4 2.2h3a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 20.2 18.6H3.8A1.5 1.5 0 0 1 2.3 17.1v-8a1.5 1.5 0 0 1 1.5-1.5z"/><circle cx="12" cy="13" r="3.3"/></svg></button>
     <button class="icon" id="screen" aria-label="Screen" title="Screen"><svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></svg></button>
     <button class="icon" id="code" aria-label="Code tools" title="Code tools"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></button>
+    <button class="icon" id="web" aria-label="Explore the web" title="Explore the web" aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18"/></svg></button>
     <button class="icon" id="folder" aria-label="Folder" title="Folder"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h3.7l2 2.3H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
     <button class="icon" id="send" aria-label="Send" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19.5V5.5M5.5 12l6.5-6.5 6.5 6.5"/></svg></button>
     </div>
@@ -642,6 +643,12 @@
         <input id="cfg-room" placeholder="default" autocomplete="off">
         <p>Everyone using this name shares one conversation, and any folder attached to it.
            Portal has no login, so treat the name as the password.</p>
+
+        <p class="alt">this page</p>
+        <div class="chips"><button type="button" class="chip" id="cfg-reload">Reload Portal</button></div>
+        <p>Fetches a fresh copy of Portal from the server and rejoins this
+           room. The conversation and these settings are kept; unsaved
+           changes in this sheet are not.</p>
       </div>
 
       <div class="panel" data-panel="voice">
@@ -923,7 +930,7 @@ const cfg = {
   micAuto:true, toolBell:true, vadSilence:TURN.silence_duration_ms,
   vadThreshold:TURN.threshold, ttsVoice:'', ttsRate:'', capture:'image',
   userPresets:[], voiceFavorites:[], codeToken:'',
-  prompt:'', skills:[], compactPrompt:'', compactTokens:null, code:false,
+  prompt:'', skills:[], compactPrompt:'', compactTokens:null, code:false, web:false,
   ...(window.__PORTAL_DEFAULTS || {}),
   ...storedCfg,
 };
@@ -1116,6 +1123,12 @@ function render() {
     : 'Code tools on: the model can read this portal and propose patches');
   $('code').setAttribute('data-tone',
     !cfg.code ? 'off' : state.codeLane === false ? 'warn' : 'on');
+  press('web', !!cfg.web,
+    !cfg.web ? 'Web exploring off -- press to let the model fetch public pages'
+    : state.webLane === false ? 'Web exploring requested, but this portal has no fetch proxy'
+    : 'Web exploring on: the model can fetch public pages through fetchproxies');
+  $('web').setAttribute('data-tone',
+    !cfg.web ? 'off' : state.webLane === false ? 'warn' : 'on');
 
   $('head-status').textContent =
     state.net === 'online' ? ''
@@ -1532,6 +1545,8 @@ function replayThink(text) {
   thinkFoldLabel(f, false);
 }
 function replayTool(it) {
+  if (it.name === 'end_turn' && !it.ok &&
+      String(it.result || '').startsWith('Nothing has reached the user this turn.')) return;
   const el = note('⚙ ' + it.name, toolDetail(it.name, it.input || {}), toolFoldFor().box);
   if (typeof it.ok === 'boolean') {
     const mark = mkEl('span', it.ok ? 'ok' : 'err');
@@ -1590,6 +1605,11 @@ function onToolResult(m) {
   // Robust to a result with no preceding delta or tool frame: it gets its
   // own note rather than being silently dropped. A voice tool that worked
   // needs no note at all; its failure still does.
+  // The first empty end_turn is a private retry instruction to the model.
+  // The next step answers the user; this transient refusal is not a failed
+  // user-facing tool call.
+  if (m.name === 'end_turn' && !m.ok &&
+      String(m.preview || '').startsWith('Nothing has reached the user this turn.')) return;
   toolBell(true);
   if (m.ok && metaVoiceTool(m.name)) return;
   const s = toolStreamNote(m.id, m.name);
@@ -1760,6 +1780,7 @@ function sendPrompt() {
     compact_prompt:cfg.compactPrompt || '',
     compact_tokens:cfg.compactTokens,
     code:!!cfg.code,
+    web:!!cfg.web,
   }));
 }
 function connect() {
@@ -1904,6 +1925,7 @@ function connect() {
     }
     else if (m.t === 'prompt_ok') {
       if (cfg.code) state.codeLane = !!m.code;
+      if (cfg.web) state.webLane = !!m.web;
       render();
       $('prompt-status').textContent = (m.chars ? `${m.chars} chars of instructions` : 'no instructions')
         + ` · skills: ${(m.skills || []).join(', ') || 'none'}`
@@ -2458,6 +2480,7 @@ $('new-chat').onclick = () => {
 };
 $('room-chip').onclick = () => { openSettings('room'); $('cfg-room').focus(); };
 $('cfg-close').onclick = () => closeSheet('sheet-settings');
+$('cfg-reload').onclick = () => location.reload();
 $('cfg-reset').onclick = () => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t:'reset' }));
   closeSheet('sheet-settings');
@@ -4128,6 +4151,12 @@ function shareFrame() {
 $('screen').onclick = startShare;
 $('code').onclick = () => {
   cfg.code = !cfg.code;
+  persistConfig();
+  sendPrompt();
+  render();
+};
+$('web').onclick = () => {
+  cfg.web = !cfg.web;
   persistConfig();
   sendPrompt();
   render();

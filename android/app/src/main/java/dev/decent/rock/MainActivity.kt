@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -19,7 +20,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ProgressBar
-import android.widget.Toast
 
 // Rock is the Portal page, nothing else: one WebView on the same URL the
 // browser would open, with the microphone and camera grants the page asks
@@ -77,6 +77,10 @@ class MainActivity : Activity() {
                 if (request.isForMainFrame) showOffline(error.description?.toString() ?: "unreachable")
             }
 
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                loading.visibility = android.view.View.VISIBLE
+            }
+
             override fun onPageFinished(view: WebView, url: String?) { loading.hidden() }
         }
         web.webChromeClient = object : WebChromeClient() {
@@ -103,7 +107,9 @@ class MainActivity : Activity() {
                 catch (e: Exception) { fileCallback = null; false }
             }
         }
-        val frame = PullToRefresh(this, web) { reload() }
+        val frame = FrameLayout(this)
+        frame.addView(web, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT))
         loading = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
             hidden()
@@ -143,14 +149,6 @@ class MainActivity : Activity() {
         if (code != REQ_FILE) return
         fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data))
         fileCallback = null
-    }
-
-    // A fresh copy of the page from the server; the page keeps its own
-    // room and settings in storage, so nothing is lost.
-    private fun reload() {
-        loading.visibility = android.view.View.VISIBLE
-        Toast.makeText(this, "Reloading Portal", Toast.LENGTH_SHORT).show()
-        web.loadUrl(PORTAL.toString())
     }
 
     private fun ProgressBar.hidden() { visibility = android.view.View.GONE }

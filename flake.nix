@@ -2,7 +2,7 @@
   description = "portal - live voice-to-text and agent chat over one WebSocket port";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.android-nixpkgs.url = "github:tadfisher/android-nixpkgs/b64ca9347779c1d9b92da7f76b4dc2b7e8f1db66";
+  inputs.android-nixpkgs.url = "github:tadfisher/android-nixpkgs/3f203aeebc5a28fff07902a5dc62cbf033985260";
 
   outputs =
     {
@@ -17,17 +17,27 @@
         "aarch64-darwin"
       ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      mkAndroidEnv =
+        pkgs:
+        import ./android/env.nix {
+          inherit pkgs nixpkgs;
+          androidOverlay = android-nixpkgs.overlays.default;
+        };
       # The Android app, Linux only: the SDK derivations are Linux builds.
       android =
         pkgs:
         nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
           import ./android {
-            inherit pkgs nixpkgs;
-            androidOverlay = android-nixpkgs.overlays.default;
+            inherit pkgs;
+            androidEnv = mkAndroidEnv pkgs;
           }
         );
     in
     {
+      lib = {
+        inherit mkAndroidEnv;
+      };
+
       packages = forAll (
         pkgs:
         rec {
@@ -46,7 +56,7 @@
           default = pkgs.mkShell {
             packages = [
               (pkgs.python3.withPackages (ps: [ ps.websockets ]))
-              pkgs.nodejs
+              pkgs.nodejs_26
             ];
           };
         }
@@ -65,7 +75,7 @@
               {
                 nativeBuildInputs = [
                   self.packages.${pkgs.stdenv.hostPlatform.system}.portal.pythonEnv
-                  pkgs.nodejs
+                  pkgs.nodejs_26
                 ];
               }
               ''

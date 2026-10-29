@@ -19,6 +19,7 @@ import trajectory
 class MetaCase(fakes.AgentCase):
     ENV = dict(SPEAK_MIN_CHARS=10, META_ON=True)
     CODE = False
+    WEB = False
 
     async def open_audio(self, portal, speaches, room):
         ws = await portal.connect('audio', room)
@@ -30,13 +31,14 @@ class MetaCase(fakes.AgentCase):
         speaches events after the speak queue drained)."""
         async with fakes.voice() as (speaches, portal):
             chat = await open_chat(portal, room)
-            if self.CODE:
+            if self.CODE or self.WEB:
                 await chat.send(json.dumps({"t": "prompt", "text": "",
-                                            "code": True}))
+                                            "code": self.CODE, "web": self.WEB}))
                 ok = await recv_json(chat)
                 while ok.get('t') != 'prompt_ok':
                     ok = await recv_json(chat)
-                self.assertTrue(ok.get('code'), 'the wrench needs the code lane on')
+                if self.CODE:
+                    self.assertTrue(ok.get('code'), 'the wrench needs the code lane on')
             audio = await self.open_audio(portal, speaches, room)
             await chat.send(json.dumps({"t": "chat", "text": text}))
             frames = await collect_until_any(chat, TURN_DONE)
@@ -203,6 +205,24 @@ class MetaBridgeTest(MetaCase):
 
 
 class FeedbackTest(MetaCase):
+    def use_store(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = mock.patch.object(server, 'TRAJECTORY', trajectory.Store(tmp.name))
+        store.start()
+        self.addCleanup(store.stop)
+
+    async def rejoin_until_verdict(self, portal, room):
+        # The final and feedback records are fire-and-forget, so the rejoin
+        # polls until the replay carries the verdict.
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while True:
+            joiner = await open_chat(portal, room)
+            frame = await recv_json(joiner)
+            await joiner.close()
+            if 'fb' in frame['items'][1] or asyncio.get_running_loop().time() > deadline:
+                return frame
+
     async def test_a_thumb_reaches_the_upstream_label_endpoint_and_the_room(self):
         self.fake.push_json({"recorded": True})
         async with fakes.voice() as (speaches, portal):
@@ -228,43 +248,23 @@ class FeedbackTest(MetaCase):
                          [r['path'] for r in self.fake.requests])
 
     async def test_a_history_replay_reattaches_tags_and_the_prior_verdict(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        store = mock.patch.object(server, 'TRAJECTORY',
-                                  trajectory.Store(tmp.name))
-        store.start()
-        self.addCleanup(store.stop)
+        self.use_store()
         self.fake.push_sse(text_stream(["First answer."]))
         self.fake.push_sse(text_stream(["Second answer."]))
         self.fake.push_json({"recorded": True})
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs3')
-                await chat.send(json.dumps({"t": "chat", "text": "one"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "one")
                 judged = frames[-1]['tag']
-                await chat.send(json.dumps({"t": "chat", "text": "two"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "two")
                 unjudged = frames[-1]['tag']
                 await chat.send(json.dumps(
                     {"t": "feedback", "tag": judged, "label": "bad"}))
                 await collect_until_any(chat, {'feedback_ack'})
                 await chat.close()
 
-                # The final and feedback records are fire-and-forget, so
-                # the rejoin polls until the replay carries the verdict.
-                deadline = asyncio.get_running_loop().time() + 3.0
-                while True:
-                    joiner = await open_chat(portal, 'thumbs3')
-                    frame = await recv_json(joiner)
-                    await joiner.close()
-                    if ('fb' in frame['items'][1]
-                            or asyncio.get_running_loop().time() > deadline):
-                        break
+                frame = await self.rejoin_until_verdict(portal, 'thumbs3')
         self.assertEqual(frame['t'], 'history')
         self.assertEqual(frame['items'], [
             {"role": "user", "text": "one"},
@@ -277,27 +277,16 @@ class FeedbackTest(MetaCase):
             'replays its tag alone, ready for a first thumb')
 
     async def test_duplicate_text_finals_replay_their_own_tags(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        store = mock.patch.object(server, 'TRAJECTORY',
-                                  trajectory.Store(tmp.name))
-        store.start()
-        self.addCleanup(store.stop)
+        self.use_store()
         self.fake.push_sse(text_stream(["Done."]))
         self.fake.push_sse(text_stream(["Done."]))
         self.fake.push_json({"recorded": True})
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs5')
-                await chat.send(json.dumps({"t": "chat", "text": "one"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "one")
                 older = frames[-1]['tag']
-                await chat.send(json.dumps({"t": "chat", "text": "two"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "two")
                 newer = frames[-1]['tag']
                 self.assertNotEqual(older, newer)
                 await chat.send(json.dumps(
@@ -305,14 +294,7 @@ class FeedbackTest(MetaCase):
                 await collect_until_any(chat, {'feedback_ack'})
                 await chat.close()
 
-                deadline = asyncio.get_running_loop().time() + 3.0
-                while True:
-                    joiner = await open_chat(portal, 'thumbs5')
-                    frame = await recv_json(joiner)
-                    await joiner.close()
-                    if ('fb' in frame['items'][1]
-                            or asyncio.get_running_loop().time() > deadline):
-                        break
+                frame = await self.rejoin_until_verdict(portal, 'thumbs5')
         self.assertEqual(frame['t'], 'history')
         self.assertEqual(frame['items'], [
             {"role": "user", "text": "one"},
@@ -324,27 +306,16 @@ class FeedbackTest(MetaCase):
             'trajectory; the newer keeps its own tag and no verdict')
 
     async def test_rewinding_the_newer_duplicate_leaves_the_survivors_tag(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        store = mock.patch.object(server, 'TRAJECTORY',
-                                  trajectory.Store(tmp.name))
-        store.start()
-        self.addCleanup(store.stop)
+        self.use_store()
         self.fake.push_sse(text_stream(["Done."]))
         self.fake.push_sse(text_stream(["Done."]))
         self.fake.push_json({"recorded": True})
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs6')
-                await chat.send(json.dumps({"t": "chat", "text": "one"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "one")
                 survivor = frames[-1]['tag']
-                await chat.send(json.dumps({"t": "chat", "text": "two"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "two")
                 self.assertNotEqual(survivor, frames[-1]['tag'])
                 await chat.send(json.dumps(
                     {"t": "feedback", "tag": survivor, "label": "good"}))
@@ -355,14 +326,7 @@ class FeedbackTest(MetaCase):
                 self.assertNotIn('chat_err', kinds(frames))
                 await chat.close()
 
-                deadline = asyncio.get_running_loop().time() + 3.0
-                while True:
-                    joiner = await open_chat(portal, 'thumbs6')
-                    frame = await recv_json(joiner)
-                    await joiner.close()
-                    if ('fb' in frame['items'][1]
-                            or asyncio.get_running_loop().time() > deadline):
-                        break
+                frame = await self.rejoin_until_verdict(portal, 'thumbs6')
         self.assertEqual(frame['t'], 'history')
         self.assertEqual(frame['items'], [
             {"role": "user", "text": "one"},
@@ -383,10 +347,7 @@ class FeedbackTest(MetaCase):
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs7')
-                await chat.send(json.dumps({"t": "chat", "text": "one"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "one")
                 judged = frames[-1]['tag']
                 await chat.send(json.dumps(
                     {"t": "feedback", "tag": judged, "label": "bad"}))
@@ -398,14 +359,7 @@ class FeedbackTest(MetaCase):
                         json.dumps({"tag": "other-%d" % i, "label": "good"}),
                         "other-%d" % i)
 
-                deadline = asyncio.get_running_loop().time() + 3.0
-                while True:
-                    joiner = await open_chat(portal, 'thumbs7')
-                    frame = await recv_json(joiner)
-                    await joiner.close()
-                    if ('fb' in frame['items'][1]
-                            or asyncio.get_running_loop().time() > deadline):
-                        break
+                frame = await self.rejoin_until_verdict(portal, 'thumbs7')
         self.assertEqual(frame['t'], 'history')
         self.assertEqual(frame['items'][1],
                          {"role": "assistant", "text": "Old answer.",
@@ -425,10 +379,7 @@ class FeedbackTest(MetaCase):
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs8')
-                await chat.send(json.dumps({"t": "chat", "text": "one"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, chat, "one")
                 survivor = frames[-1]['tag']
                 await store_obj.record(
                     'thumbs8', 'feedback', 'user',
@@ -462,10 +413,7 @@ class FeedbackTest(MetaCase):
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs4')
-                await chat.send(json.dumps({"t": "chat", "text": "go"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                await fakes.chat_turn(self, chat, "go")
                 await chat.close()
                 joiner = await open_chat(portal, 'thumbs4')
                 frame = await recv_json(joiner)
@@ -476,25 +424,14 @@ class FeedbackTest(MetaCase):
                           {"role": "assistant", "text": "No store here."}])
 
     async def test_a_stamped_final_goes_upstream_tag_free(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        store = mock.patch.object(server, 'TRAJECTORY',
-                                  trajectory.Store(tmp.name))
-        store.start()
-        self.addCleanup(store.stop)
+        self.use_store()
         self.fake.push_sse(text_stream(["First answer."]))
         self.fake.push_sse(text_stream(["Second answer."]))
         with mock.patch.object(server, 'SPEACHES_WS', ''):
             async with PortalServer() as portal:
                 chat = await open_chat(portal, 'thumbs9')
-                await chat.send(json.dumps({"t": "chat", "text": "one"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
-                await chat.send(json.dumps({"t": "chat", "text": "two"}))
-                frames = await collect_until_any(chat,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                await fakes.chat_turn(self, chat, "one")
+                await fakes.chat_turn(self, chat, "two")
                 history = list(server.ROOMS['thumbs9'].history)
                 await chat.close()
         self.assertIn('tag', history[1],
@@ -1088,7 +1025,7 @@ class TextRecoveryTest(MetaCase):
 class RepeatedLineTest(MetaCase):
     """Each line is heard once. A model that re-sends its say after the
     "spoken" result (observed live: the second turn of every session on
-    llm.decent.dev), or closes with the same words in end_turn's text, gets
+    a speaches-plus gateway), or closes with the same words in end_turn's text, gets
     "already said" back instead of a second voicing; and the calls it
     stacks after end_turn in one message are answered, never run."""
 

@@ -254,7 +254,6 @@ CODE_READ_CHARS = 60000
 CODE_SEARCH_CHARS = 20000
 BOOT_MARK = 'booting.json'
 OVERLAY = None
-
 def code_enabled():
     return bool(DATA_DIR and CODE_TOKEN)
 
@@ -902,7 +901,6 @@ def restart_server():
     env['PORTAL_PRISTINE_DIR'] = str(PRISTINE_DIR)
     print("[CODE] restarting", flush=True)
     os.execve(sys.executable, [sys.executable, str(PRISTINE_DIR / 'server.py')], env)
-
 def _json_headers(body, **extra):
     return {'Content-Type': 'application/json',
             'Content-Length': str(len(body)), **extra}
@@ -1354,7 +1352,6 @@ class Session:
         self.state()
         self.log('system', 'stop', 'Done')
         self._send({"t": "stopped"})
-
 class Room:
     def __init__(self, name):
         self.name = name
@@ -1364,6 +1361,7 @@ class Room:
         self.root = ""
         self.write = False
         self.caps = []
+        self.instructions = None
         self.pending = {}
         self.history = []
         self.turn_lock = asyncio.Lock()
@@ -1381,6 +1379,7 @@ class Room:
         self.prompt = ''
         self.skills = []
         self.code = False
+        self.web = False
         self.compact_tokens = COMPACT_TOKENS
         self.compact_prompt = ''
         self.last_compaction = None
@@ -1942,7 +1941,7 @@ def protocol_feedback(resp, tools, *, code_json=False, anthropic=False):
 
 def recover_code_call(msg, tools):
     """A gateway can leak complete calls into content even in required mode
-    (observed: every tool round after the first on llm.decent.dev, the
+    (observed: every tool round after the first on a speaches-plus gateway, the
     envelope unterminated and repeated three times). Accept whole JSON
     envelopes for offered Portal tools only. Never guess names, repair
     JSON, parse prose or code fences, or run bridge tools from text.
@@ -1962,10 +1961,12 @@ def recover_code_call(msg, tools):
 
 
 CODE_PROTOCOL = os.environ.get('PORTAL_CODE_PROTOCOL', 'auto')
+SPEACHES_HOSTS = frozenset(h.strip() for h in
+                           os.environ.get('PORTAL_SPEACHES_HOSTS', '').split(',') if h.strip())
 
 
 def json_code_protocol(host):
-    return CODE_PROTOCOL == 'json' or (CODE_PROTOCOL == 'auto' and host == 'llm.decent.dev')
+    return CODE_PROTOCOL == 'json' or (CODE_PROTOCOL == 'auto' and host in SPEACHES_HOSTS)
 
 
 def code_history(history):
@@ -2073,7 +2074,7 @@ class OpenAIBackend:
                                  [{'type': 'text', 'text': task}] + images if images else task}],
                    'response_format': {'type': 'json_schema', 'json_schema': {
                        'name': 'portal_code_action', 'schema': schema, 'strict': True}}}
-        if host == 'llm.decent.dev':
+        if host in SPEACHES_HOSTS:
             # This gateway disables thinking for guided output unless asked
             # explicitly (speaches-plus resolve_guided_think_close). Coding
             # needs the model's reasoning before the constrained JSON action.
@@ -2234,7 +2235,7 @@ class OpenAIBackend:
              force_tool=False, on_tool=None, on_think=None, think=False,
              traj_tag=None, abort=None):
         preserve_reasoning = ('laguna' in model.lower() or
-                              (host == 'llm.decent.dev' and
+                              (host in SPEACHES_HOSTS and
                                model in ('llm-default', 'vision-default')))
         if not preserve_reasoning:
             history = [{k: v for k, v in m.items()
@@ -2414,7 +2415,6 @@ ADMIN_SNAPSHOT_EVERY = float(os.environ.get('PORTAL_ADMIN_SNAPSHOT_EVERY',
 # a laptop and the wrong one for anything behind a proxy -- so the module sets
 # it, and startup says so when it is missing.
 ADMIN_TOKEN = os.environ.get('PORTAL_ADMIN_TOKEN', '')
-
 def peer_host(ws):
     addr = getattr(ws, 'remote_address', None)
     return str(addr[0]) if isinstance(addr, tuple) and addr else ''
@@ -2718,7 +2718,7 @@ def subagent_tools(room):
               if t.get("name") in READ_ONLY_BRIDGE_TOOLS]
     code = ([t for t in CODE_TOOLS if t["name"] in ("code_search", "code_read")]
             if code_enabled() and getattr(room, 'code', False) else [])
-    return bridge + web_tools() + code
+    return bridge + (web_tools() if getattr(room, "web", False) else []) + code
 
 def spawn_tools(room):
     return [SPAWN_TOOL] if subagent_tools(room) else []
@@ -3212,7 +3212,6 @@ def fetch_url_text(url):
         return (text[:WEB_MAX_CHARS]
                 + "\n[truncated: the page went on past this point]")
     return text
-
 def now_line():
     t = datetime.now().astimezone()
     return (f"It is {t.strftime('%A')}, {t.strftime('%B')} {t.day}, "
@@ -3321,7 +3320,8 @@ def offered_tools(room):
     bridge_tools = room.tools if (room.bridge and room.tools) else []
     return (list(bridge_tools)
             + (META_TOOLS + ocr_tools() + trajectory_tools()
-               + web_tools() + code_tools(room) + spawn_tools(room)
+               + (web_tools() if getattr(room, "web", False) else [])
+               + code_tools(room) + spawn_tools(room)
                if meta_mode(room) else []))
 
 # What fills the context: the page's ring. Counted in characters of what the
@@ -3417,6 +3417,12 @@ def system_for(room):
                     "read a file before you overwrite it and keep edits exact"
                     if getattr(room, 'write', False) else "all read-only"),
             steps=META_STEPS if meta else AGENT_TOOL_STEPS)
+        ins = getattr(room, 'instructions', None)
+        if ins:
+            base += (f"\n\nProject instructions from {ins['file']} at the root "
+                     f"of {room.root or 'the connected directory'} -- the "
+                     "owner's own guide to what this directory holds and how "
+                     "to work in it. Follow them:\n" + ins['text'])
         if any(t.get("name") == "claude_ask" for t in room.tools):
             base += "\n\n" + CLAUDE_BRIEF
         if any(t.get("name") == "codex_ask" for t in room.tools):
@@ -3427,7 +3433,7 @@ def system_for(room):
         base += "\n\n" + META_BRIEF
         if TRAJECTORY is not None:
             base += " " + TRAJECTORY_BRIEF
-        for t in web_tools():
+        for t in (web_tools() if getattr(room, "web", False) else []):
             base += " " + WEB_BRIEFS[t["name"]]
         if spawn_tools(room):
             base += " " + SPAWN_BRIEF
@@ -3456,6 +3462,7 @@ def system_for(room):
 # which runs on the room rather than on a socket, reads the same prompt a
 # typed one does. Bounded so a stray paste cannot fill the context.
 PROMPT_MAX_CHARS = int(os.environ.get('PORTAL_PROMPT_MAX_CHARS', '20000'))
+PROJECT_INSTRUCTIONS_MAX_CHARS = int(os.environ.get('PORTAL_PROJECT_INSTRUCTIONS_MAX_CHARS', '20000'))
 SKILLS_MAX = 32
 SKILL_NAME_MAX = 60
 
@@ -3465,6 +3472,7 @@ def set_room_prompt(room, msg):
     browser already holds."""
     room.prompt = field(msg, "text")[:PROMPT_MAX_CHARS]
     room.code = bool(msg.get("code")) and code_enabled()
+    room.web = bool(msg.get("web")) and bool(FETCH_PROXY)
     skills = []
     raw = msg.get("skills")
     for sk in (raw if isinstance(raw, list) else []):
@@ -3492,7 +3500,8 @@ def set_room_prompt(room, msg):
                            else COMPACT_TOKENS)
     return {"t": "prompt_ok", "chars": len(room.prompt),
             "skills": [sk["name"] for sk in skills],
-            "compact": room.compact_tokens, "code": room.code}
+            "compact": room.compact_tokens, "code": room.code,
+            "web": room.web}
 
 async def call_bridge_tool(room, block, timeout=60):
     """Forward one tool_use block to the bridge; returns {content, is_error?}."""
@@ -3574,8 +3583,8 @@ async def say_line(room, line, said):
 
 def already_said(said, line):
     """Whether the turn has already spoken these words, whitespace aside.
-    A model that re-sends its say after seeing "spoken" (llm.decent.dev
-    does, on the second turn of a session), or closes with the same words
+    A model that re-sends its say after seeing "spoken" (a speaches-plus
+    gateway does, on the second turn of a session), or closes with the same words
     in end_turn's text, must not be heard twice."""
     key = " ".join(str(line).split())
     return bool(key) and any(" ".join(s.split()) == key for s in said)
@@ -4227,6 +4236,139 @@ def abort_turn(room):
     task.cancel()
     return True
 
+ROUTER_URL = os.environ.get('PORTAL_ROUTER_URL', '').rstrip('/')
+ROUTER_PROVIDER = os.environ.get('PORTAL_ROUTER_PROVIDER', 'kev')
+ROUTER_MODEL = os.environ.get('PORTAL_ROUTER_MODEL',
+                              'clm-latest' if ROUTER_PROVIDER == 'clm' else 'kev-latest')
+ROUTER_TIMEOUT = float(os.environ.get('PORTAL_ROUTER_TIMEOUT', '5'))
+ROUTER_MODE = os.environ.get('PORTAL_ROUTER_MODE', 'shadow')
+ROUTER_SHADOW_URL = os.environ.get('PORTAL_ROUTER_SHADOW_URL', '').rstrip('/')
+ROUTER_SHADOW_PROVIDER = os.environ.get('PORTAL_ROUTER_SHADOW_PROVIDER', 'kev')
+ROUTER_SHADOW_MODEL = os.environ.get(
+    'PORTAL_ROUTER_SHADOW_MODEL',
+    'clm-latest' if ROUTER_SHADOW_PROVIDER == 'clm' else 'kev-latest')
+ROUTER_PLUMBING = frozenset({'say', 'end_turn'})
+ROUTER_NONE = 'none'
+ROUTER_NONE_DESC = "No tool: answer or chat directly from what is already known."
+ROUTER_INSTRUCTIONS = ("A voice assistant just heard the user's latest message. "
+                       "Which tool should it call first to handle it? Choose none "
+                       "if it should just answer.")
+ROUTER_PREV_TURNS = 2
+ROUTER_USER_CHARS = 700
+ROUTER_PREV_CHARS = 220
+ROUTER_DESC_CHARS = 90
+
+def router_clip(s, n):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[:n - 1] + "\u2026"
+
+def router_calls(m):
+    """(name, input) of every call in one assistant entry, either wire form."""
+    out = []
+    c = m.get("content")
+    if isinstance(c, list):
+        out += [(b.get("name"), b.get("input") or {}) for b in c
+                if isinstance(b, dict) and b.get("type") == "tool_use"]
+    for tc in m.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        out.append((fn.get("name"), args if isinstance(args, dict) else {}))
+    return out
+
+def router_text(m):
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(b.get("text", "") for b in c
+                        if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+def router_state(history):
+    """The router's input, in the exact shape its training records carry:
+    up to two earlier user turns with what the assistant said and which
+    tools it used, then the message being answered."""
+    start = turn_start(history)
+    if not history or history[start].get("role") != "user":
+        return None
+    lines = []
+    for m in history[:start]:
+        if not isinstance(m, dict) or m.get("void"):
+            continue
+        role = m.get("role")
+        if role == "user" and not isinstance(m.get("content"), list) or (
+                role == "user" and not any(isinstance(b, dict) and b.get("type") == "tool_result"
+                                           for b in m["content"])):
+            lines.append("User: " + router_clip(router_text(m), ROUTER_PREV_CHARS))
+        elif role == "assistant":
+            calls = router_calls(m)
+            used = [n for n, _ in calls if n and n not in ROUTER_PLUMBING]
+            said = " ".join([unwrap_say(router_text(m)).strip()] + [
+                str(i.get("text", "")) for n, i in calls if n in ROUTER_PLUMBING]).strip()
+            if used:
+                lines.append("Assistant used: " + ", ".join(used))
+            if said:
+                lines.append("Assistant: " + router_clip(said, ROUTER_PREV_CHARS))
+    recent, users = [], 0
+    for line in reversed(lines):
+        recent.append(line)
+        users += line.startswith("User: ")
+        if users >= ROUTER_PREV_TURNS:
+            break
+    latest = router_clip(router_text(history[start]), ROUTER_USER_CHARS)
+    return (("Earlier:\n" + "\n".join(reversed(recent)) + "\n\n") if recent else "") \
+        + "Latest user message: " + latest
+
+def router_request(history, offered, model=None, provider='kev'):
+    state = router_state(history)
+    options = {}
+    for t in offered:
+        name = t.get("name")
+        if not name or name in ROUTER_PLUMBING:
+            continue
+        desc = re.split(r"(?<=[.:;])\s", (t.get("description") or "").strip(), maxsplit=1)[0]
+        desc = desc[:ROUTER_DESC_CHARS].rstrip(" .")
+        options[name] = (f"{name}: {desc}" if desc else name) if provider == 'clm' else (desc or None)
+    if not state or not options:
+        return None
+    return {"state": state, "model": model or ROUTER_MODEL, "questions": {"tool": {
+        "type": "choice", "instructions": ROUTER_INSTRUCTIONS,
+        "criteria": {ROUTER_NONE: ("none: " + ROUTER_NONE_DESC if provider == 'clm'
+                                   else ROUTER_NONE_DESC), **options}}}}
+
+async def route_decision(room, offered, url=None, model=None, provider=None):
+    """The router's pick, or None when it is off, slow or down.
+    Never raises: an outage falls back to the agent's usual tool choice."""
+    url, model = url or ROUTER_URL, model or ROUTER_MODEL
+    provider = provider or ROUTER_PROVIDER
+    body = router_request(room.history, offered, model, provider)
+    if body is None:
+        return None
+    started = time.monotonic()
+    try:
+        resp = await asyncio.wait_for(asyncio.to_thread(
+            _post_json, url, '/v1/systemone', body, {}), ROUTER_TIMEOUT)
+        ans = resp["answers"]["tool"]
+    except Exception as e:
+        warn('ROUTER', f"{room.name}: {e}")
+        return None
+    probs = ans.get("probabilities") or {}
+    return {"model": model, "provider": provider, "pick": ans.get("choice"),
+            "p": probs.get(ans.get("choice")),
+            "top": sorted(probs.items(), key=lambda kv: -kv[1])[:3],
+            "ms": round((time.monotonic() - started) * 1000)}
+
+async def record_route(room, task, actual, cut, applied=False, mode=None):
+    pick = await task
+    if pick is not None:
+        await record_event(room, 'router', 'system', json.dumps(
+            {**pick, "actual": actual or ROUTER_NONE, "cut": cut,
+             "mode": mode or ("active" if ROUTER_MODE == 'active' else "shadow"),
+             "applied": applied}))
+
 async def agent_turn(room, text, agent=None, images=None, capture=None,
                      answer=True, origin=None):
     """One user turn: LLM call, tool loop via the bridge, final text.
@@ -4235,6 +4377,10 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
     the brain button, which asks for a reply to a turn that was only logged.
     answer=False is the other half: record the message and stop, which is what
     a send with auto-answer off does."""
+    async def settle(tu, content, err, name=None):
+        results.append((tu["id"], content, err))
+        await emit_tool_result(room, tu["id"], name or tu["name"], not err, content)
+
     agent = dict(agent or default_agent_config())
     loop = asyncio.get_running_loop()
     backend = BACKENDS.get(agent["api"], AGENT_BACKEND)
@@ -4367,6 +4513,11 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
         stats = {"steps": 0, "thinking": 0, "tool_calls": 0,
                  "tool_results": 0, "reply": 0}
         usage = None
+        routed = None
+        shadowed = None
+        route_pick = None
+        first_tool = None
+        cut = False
         try:
             room.meta_turn = meta
             system = system_for(room)
@@ -4374,8 +4525,22 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
             fs_bridge = any(t.get("name") in READ_ONLY_BRIDGE_TOOLS
                             | WRITE_BRIDGE_TOOLS for t in bridge_tools)
             offered = offered_tools(room)
+            if ROUTER_URL and offered:
+                routed = spawn(route_decision(room, offered))
+            if ROUTER_SHADOW_URL and offered:
+                shadowed = spawn(route_decision(
+                    room, offered, ROUTER_SHADOW_URL, ROUTER_SHADOW_MODEL,
+                    ROUTER_SHADOW_PROVIDER))
+            if routed is not None and ROUTER_MODE == 'active':
+                decision = await routed
+                pick = decision.get('pick') if decision else None
+                if pick == ROUTER_NONE or pick in {
+                        t['name'] for t in offered if t['name'] not in ROUTER_PLUMBING}:
+                    route_pick = pick
+            route_tool = route_pick if route_pick not in (None, ROUTER_NONE) else None
+            if route_pick == ROUTER_NONE:
+                offered = [t for t in offered if t['name'] in ROUTER_PLUMBING]
             tools = backend.tools(offered) if offered else None
-            schemas = {t["name"]: t.get("input_schema") or {} for t in offered}
             rejected = []
             code_work = False
             code_started = False
@@ -4403,19 +4568,32 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                 # A silent end_turn forces say on the next call, so the
                 # answer reaches the user instead of another end_turn.
                 force = 'say' if force_say else (
-                    (fs_bridge and step == 0) or (code_work and
+                    route_tool if step == 0 and route_tool else
+                    (fs_bridge and step == 0 and route_pick != ROUTER_NONE) or (code_work and
                      (force_code_retry or repeated_code_read)))
                 force_code_retry = force_say = False
                 elide_turn_results(turn_results)
                 # A repeated unchanged read is a stalled decision. For one
                 # round, offer search/edit/finish instead of the same read.
-                step_tools = (backend.tools([t for t in offered if t['name'] != 'code_read'])
-                              if repeated_code_read else tools)
+                step_offered = ([t for t in offered if t['name'] == route_tool]
+                                if step == 0 and route_tool else
+                                [t for t in offered if t['name'] != 'code_read']
+                                if repeated_code_read else offered)
+                step_tools = backend.tools(step_offered) if tools else None
+                step_schemas = ({t['name']: t.get('input_schema') or {}
+                                 for t in step_offered} if step_tools else {})
                 repeated_code_read = False
                 resp = await call_agent(room, backend, system, step_tools, agent,
                                         on_delta, force, buf, pending, on_tool,
-                                        on_think, think, coding=code_started)
+                                        on_think,
+                                        think and not (step == 0 and route_tool
+                                                       and isinstance(backend,
+                                                                      AnthropicBackend)),
+                                        coding=code_started)
                 room.history.append(resp["assistant"])
+                if first_tool is None:
+                    first_tool = next((tu["name"] for tu in resp["tool_uses"]
+                                       if tu["name"] not in ROUTER_PLUMBING), None)
                 retire_rejected(rejected, step)
                 stats["steps"] += 1
                 stats["thinking"] += len(resp.get("thinking") or "")
@@ -4501,9 +4679,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         # one per call, and says why.
                         why = "not run: end_turn already closed this turn"
                         tiny.add(tu["id"])
-                        results.append((tu["id"], why, True))
-                        await emit_tool_result(room, tu["id"],
-                                               tu["name"] or "?", False, why)
+                        await settle(tu, why, True, tu["name"] or "?")
                         continue
                     err = tu.get("error")
                     if err:
@@ -4511,29 +4687,22 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         # the model is told exactly what it sent and the
                         # client sees the same failure, so nobody is left
                         # inferring what happened from the next sentence.
-                        results.append((tu["id"], err, True))
-                        await emit_tool_result(room, tu["id"],
-                                               tu["name"] or "?", False, err)
+                        await settle(tu, err, True, tu["name"] or "?")
                         continue
                     problem = (f"{tu['name']} is not a tool offered in this turn"
-                               if tu["name"] not in schemas
-                               else validate_tool_input(schemas[tu["name"]],
+                               if tu["name"] not in step_schemas
+                               else validate_tool_input(step_schemas[tu["name"]],
                                                         tu.get("input")))
                     if problem:
                         tiny.add(tu["id"])
                         invalid.add(tu["id"])
-                        results.append((tu["id"], problem, True))
-                        await emit_tool_result(room, tu["id"], tu["name"],
-                                               False, problem)
+                        await settle(tu, problem, True)
                         continue
                     if meta and tu["name"] == "say":
                         line = str((tu.get("input") or {}).get("text") or "")
                         tiny.add(tu["id"])
                         if already_said(said, line):
-                            results.append((tu["id"], "already said this turn",
-                                            False))
-                            await emit_tool_result(room, tu["id"], "say", True,
-                                                   "already said this turn")
+                            await settle(tu, "already said this turn", False)
                             continue
                         await say_line(room, line, said)
                         results.append((tu["id"], "spoken", False))
@@ -4557,9 +4726,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                             why = ("Nothing has reached the user this turn. "
                                    "Give the answer with say, or as end_turn's "
                                    "text.")
-                            results.append((tu["id"], why, True))
-                            await emit_tool_result(room, tu["id"], "end_turn",
-                                                   False, why)
+                            await settle(tu, why, True)
                             continue
                         results.append((tu["id"], "ended", False))
                         ended = True
@@ -4572,9 +4739,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         content, is_err = await spawn_agents(
                             room, agent, backend,
                             inp if isinstance(inp, dict) else {})
-                        results.append((tu["id"], content, is_err))
-                        await emit_tool_result(room, tu["id"], "spawn_agents",
-                                               not is_err, content)
+                        await settle(tu, content, is_err)
                         continue
                     if meta and tu["name"] == "tune_voice":
                         inp = tu.get("input")
@@ -4594,10 +4759,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                            f"got {voice!r}")
                         tiny.add(tu["id"])
                         if problem:
-                            results.append((tu["id"], problem, True))
-                            await emit_tool_result(room, tu["id"],
-                                                   "tune_voice", False,
-                                                   problem)
+                            await settle(tu, problem, True)
                             continue
                         if rate is not None or voice is not None:
                             if rate is not None:
@@ -4610,25 +4772,19 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         # reports the current settings.
                         line = (f"rate {room.tts_rate}, voice "
                                 f"{room.tts_voice or 'default'}")
-                        results.append((tu["id"], line, False))
-                        await emit_tool_result(room, tu["id"], "tune_voice",
-                                               True, line)
+                        await settle(tu, line, False)
                         continue
                     if meta and tu["name"] == "now":
                         line = now_line()
                         tiny.add(tu["id"])
-                        results.append((tu["id"], line, False))
-                        await emit_tool_result(room, tu["id"], "now", True,
-                                               line)
+                        await settle(tu, line, False)
                         continue
                     if meta and tu["name"] == "set_reminder":
                         inp = tu.get("input")
                         inp = inp if isinstance(inp, dict) else {}
                         line, bad = await arm_reminder(room, inp)
                         tiny.add(tu["id"])
-                        results.append((tu["id"], line, bad))
-                        await emit_tool_result(room, tu["id"], "set_reminder",
-                                               not bad, line)
+                        await settle(tu, line, bad)
                         continue
                     if meta and tu["name"] == "set_turn_detection":
                         inp = tu.get("input")
@@ -4640,10 +4796,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         if not got:
                             line = ("nothing usable: silence_ms is 50-5000, "
                                     "threshold is 0-1")
-                            results.append((tu["id"], line, True))
-                            await emit_tool_result(room, tu["id"],
-                                                   "set_turn_detection",
-                                                   False, line)
+                            await settle(tu, line, True)
                             continue
                         # Merge, as the user tune path does for voice and
                         # rate: a key this call does not carry keeps its
@@ -4653,10 +4806,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         await room_broadcast(room, tuned_frame(room))
                         line = ", ".join(f"{k} {v}" for k, v
                                          in sorted(room.turn.items()))
-                        results.append((tu["id"], line, False))
-                        await emit_tool_result(room, tu["id"],
-                                               "set_turn_detection", True,
-                                               line)
+                        await settle(tu, line, False)
                         continue
                     if meta and tu["name"] in ("hold", "resume"):
                         room.auto = tu["name"] == "resume"
@@ -4665,16 +4815,12 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         tiny.add(tu["id"])
                         line = ("answering again" if room.auto else
                                 "holding: listening without answering")
-                        results.append((tu["id"], line, False))
-                        await emit_tool_result(room, tu["id"], tu["name"],
-                                               True, line)
+                        await settle(tu, line, False)
                         continue
                     if meta and tu["name"] == "chime":
                         await room_broadcast(room, {"t": "chime"})
                         tiny.add(tu["id"])
-                        results.append((tu["id"], "chimed", False))
-                        await emit_tool_result(room, tu["id"], "chime", True,
-                                               "chimed")
+                        await settle(tu, "chimed", False)
                         continue
                     if meta and UPSTREAM_HOSTS and tu["name"] == "ocr":
                         # Blocking upstream reads run off the loop, as the
@@ -4707,9 +4853,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 is_err = False
                             except Exception as e:
                                 content, is_err = str(e), True
-                        results.append((tu["id"], content, is_err))
-                        await emit_tool_result(room, tu["id"], "ocr",
-                                               not is_err, content)
+                        await settle(tu, content, is_err)
                         continue
                     if (meta and TRAJECTORY is not None
                             and tu["name"] == "remember"):
@@ -4725,9 +4869,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 line, bad = "remembered", False
                             except Exception as e:
                                 line, bad = f"could not store it: {e}", True
-                        results.append((tu["id"], line, bad))
-                        await emit_tool_result(room, tu["id"], "remember",
-                                               not bad, line)
+                        await settle(tu, line, bad)
                         continue
                     if (meta and TRAJECTORY is not None
                             and tu["name"] == "recall"):
@@ -4740,9 +4882,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                             bad = False
                         except Exception as e:
                             line, bad = f"recall failed: {e}", True
-                        results.append((tu["id"], line, bad))
-                        await emit_tool_result(room, tu["id"], "recall",
-                                               not bad, line)
+                        await settle(tu, line, bad)
                         continue
                     if (meta and TRAJECTORY is not None
                             and tu["name"] == "compact"):
@@ -4768,11 +4908,9 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                     "the summary" if dropped else
                                     "nothing old enough to compact")
                             bad = False
-                        results.append((tu["id"], line, bad))
-                        await emit_tool_result(room, tu["id"], "compact",
-                                               not bad, line)
+                        await settle(tu, line, bad)
                         continue
-                    if meta and FETCH_PROXY and (
+                    if meta and room.web and FETCH_PROXY and (
                             tu["name"] == "fetch_url"
                             or (tu["name"] == "web_search" and KAGI_KEY)):
                         # A refused URL, a dead proxy or an upstream 500
@@ -4794,9 +4932,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 is_err = False
                             except Exception as e:
                                 content, is_err = str(e), True
-                        results.append((tu["id"], content, is_err))
-                        await emit_tool_result(room, tu["id"], tu["name"],
-                                               not is_err, content)
+                        await settle(tu, content, is_err)
                         continue
                     if meta and code_enabled() and tu["name"] in (
                             "code_search", "code_read", "patch_propose", "patch_list"):
@@ -4851,9 +4987,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                             is_err = False
                         except Exception as e:
                             content, is_err = str(e), True
-                        results.append((tu["id"], content, is_err))
-                        await emit_tool_result(room, tu["id"], tu["name"],
-                                               not is_err, content)
+                        await settle(tu, content, is_err)
                         continue
                     await room_broadcast(room, {"t": "tool", "id": tu["id"],
                                                 "name": tu["name"],
@@ -4861,9 +4995,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                     r = await call_bridge_tool(room, tu)
                     content = str(r.get("content", ""))[:100000]
                     is_err = bool(r.get("is_error"))
-                    results.append((tu["id"], content, is_err))
-                    await emit_tool_result(room, tu["id"], tu["name"],
-                                           not is_err, content)
+                    await settle(tu, content, is_err)
                 stats["tool_results"] += sum(len(str(c)) for _, c, _ in results)
                 msgs = backend.results_to_messages(results)
                 room.history.extend(msgs)
@@ -4934,6 +5066,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
             # Cut off by the user: what streamed stays on screen and in the
             # record, marked, so the model knows it never finished; the
             # frame closes the bubble without an error.
+            cut = True
             partial = "".join(streamed).strip()
             if partial:
                 room.history.append({"role": "assistant",
@@ -4950,10 +5083,14 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
             await finish(room, stats, usage, {"t": "chat_err", "e": str(e)})
         finally:
             room.meta_turn = False
+            if routed is not None:
+                spawn(record_route(room, routed, first_tool, cut,
+                                   route_pick is not None))
+            if shadowed is not None:
+                spawn(record_route(room, shadowed, first_tool, cut, mode="shadow"))
             if room.turn_task is asyncio.current_task():
                 room.turn_task = None
                 room.turn_abort = None
-
 async def answer_models(ws, asked):
     """The listing runs as its own task: awaiting it inline would stall every
     later message on this socket behind a slow model host's timeout."""
@@ -5513,6 +5650,11 @@ async def bridge_handler(ws, room):
                 room.write = any(t.get("name") in WRITE_BRIDGE_TOOLS
                                  for t in room.tools)
                 caps = msg.get("caps", [])
+                ins = msg.get("instructions")
+                text = str(ins.get("text") or "") if isinstance(ins, dict) else ""
+                room.instructions = ({"file": str(ins.get("file") or "AGENTS.md")[:64],
+                                      "text": text[:PROJECT_INSTRUCTIONS_MAX_CHARS]}
+                                     if text.strip() else None)
                 room.caps = [c for c in caps
                              if isinstance(c, str) and len(c) <= 16][:8] \
                     if isinstance(caps, list) else []
@@ -5531,6 +5673,7 @@ async def bridge_handler(ws, room):
             room.root = ""
             room.write = False
             room.caps = []
+            room.instructions = None
             for fut in room.pending.values():
                 if not fut.done():
                     fut.set_result({"content": "Console bridge disconnected.",
@@ -5602,7 +5745,6 @@ TUNING = {
     'silence_duration_ms': (50, 5000),
 }
 VOICE_OK = re.compile(r'^[A-Za-z0-9_.-]{1,40}$')
-
 def clamp_tuning(msg):
     """The turn-detection subset a browser may set, clamped to what the
     upstream accepts. Absent and unparseable keys are simply left out."""
@@ -5894,7 +6036,6 @@ async def audio_handler(ws, room, listen=False):
         if room.audio is ws:
             room.audio = None
         warn('AUDIO', f"room '{room.name}' disconnected")
-
 def first_header(request, name):
     """The first value of a header, tolerating a duplicate.
 
@@ -6523,7 +6664,6 @@ def static_read(file_path, held):
     if etag is None:
         etag = _STATIC_TAGS[key] = '"%s"' % hashlib.sha256(body).hexdigest()[:32]
     return body, etag
-
 def ocr_relay_frame(ev):
     """One upstream SSE frame respelled into this server's vocabulary, or
     None for a type outside it. Each frame is a literal so the vocabulary

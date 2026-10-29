@@ -109,8 +109,24 @@ class GatingTest(unittest.TestCase):
             self.assertEqual([t['name'] for t in server.web_tools()],
                              ['web_search', 'fetch_url'])
 
+    def test_room_must_enable_web_even_when_proxy_is_configured(self):
+        room = server.Room('web-off')
+        room.audio = object()
+        with mock.patch.multiple(server, FETCH_PROXY='http://p:1', KAGI_KEY='k'):
+            self.assertFalse(server.set_room_prompt(room, {'web': False})['web'])
+            self.assertFalse(any(t['name'] in ('fetch_url', 'web_search')
+                                 for t in server.offered_tools(room)))
+            self.assertTrue(server.set_room_prompt(room, {'web': True})['web'])
+            self.assertEqual([t['name'] for t in server.offered_tools(room)
+                              if t['name'] in ('fetch_url', 'web_search')],
+                             ['web_search', 'fetch_url'])
+            self.assertFalse(server.set_room_prompt(room, {'web': False})['web'])
+            self.assertNotIn('fetch_url', server.system_for(room))
+        with mock.patch.object(server, 'FETCH_PROXY', ''):
+            self.assertFalse(server.set_room_prompt(room, {'web': True})['web'])
+
     def test_the_brief_matches_what_is_offered(self):
-        room = types.SimpleNamespace(bridge=None, tools=[], audio=object())
+        room = types.SimpleNamespace(bridge=None, tools=[], audio=object(), web=True)
         with mock.patch.object(server, 'META_ON', True):
             with mock.patch.multiple(server, FETCH_PROXY='', KAGI_KEY=''):
                 bare = server.system_for(room)
@@ -187,6 +203,7 @@ class CheckUrlResolvedTest(unittest.TestCase):
 
 
 class WebCase(MetaCase):
+    WEB = True
     """A full meta turn against the fake proxy: dispatch, executor,
     emit_tool_result, and the is_error path all exercised end to end."""
 

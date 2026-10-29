@@ -1,53 +1,22 @@
 # The Rock APK: Portal's page in a WebView. Built offline from deps.json (a
 # gradle dependency manifest recorded by `nix build .#android-deps`) with the
-# Android SDK from android-nixpkgs. Everything Google serves is fetched over
-# IPv4: dl.google.com answers 404 over IPv6 from some networks while gradle,
-# which picks IPv4 itself, never notices.
+# shared Android environment from ./env.nix.
 {
   pkgs,
-  nixpkgs,
-  androidOverlay,
+  androidEnv,
 }:
 let
   inherit (pkgs) lib;
-  system = pkgs.stdenv.hostPlatform.system;
-  androidPkgs = import nixpkgs {
-    inherit system;
-    overlays = [ androidOverlay ];
-    config = {
-      allowUnfree = true;
-      android_sdk.accept_license = true;
-    };
-  };
-  sdk = androidPkgs.androidSdk (
-    s: with s; [
-      cmdline-tools-19-0
-      build-tools-35-0-0
-      build-tools-36-0-0
-      platform-tools
-      platforms-android-36
-    ]
-  );
-  javaEnv = ''
-    export ANDROID_HOME="${sdk}/share/android-sdk"
-    export ANDROID_SDK_ROOT="$ANDROID_HOME"
-    export JAVA_HOME="${pkgs.jdk17.home}"
-    export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/36.0.0:$JAVA_HOME/bin:$PATH"
-  '';
-  fetchurlIpv4 =
-    args: pkgs.fetchurl (args // { curlOptsList = (args.curlOptsList or [ ]) ++ [ "-4" ]; });
-  mitmCacheIpv4 = pkgs.mitm-cache.overrideAttrs (o: {
-    passthru = (o.passthru or { }) // {
-      fetch = pkgs.callPackage "${nixpkgs}/pkgs/by-name/mi/mitm-cache/fetch.nix" {
-        fetchurl = fetchurlIpv4;
-      };
-    };
-  });
-  fetchGradleDeps =
-    pkgs.callPackage "${nixpkgs}/pkgs/development/tools/build-managers/gradle/fetch-deps.nix"
-      {
-        mitm-cache = mitmCacheIpv4;
-      };
+  inherit (androidEnv)
+    sdk
+    jdk
+    gradle
+    fetchGradleDeps
+    compressDepsJson
+    ;
+  buildTools = "36.0.0";
+  javaEnv = androidEnv.javaEnv sdk + androidEnv.pathExport buildTools;
+  gradleQuiet = androidEnv.gradleQuiet sdk buildTools;
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
@@ -60,29 +29,17 @@ let
       ./app/src
     ];
   };
-  gradleQuiet = ''
-    export HOME=$(mktemp -d)
-    export ANDROID_USER_HOME="$HOME/.android"
-    export ANDROID_SDK_HOME="$HOME"
-    mkdir -p "$ANDROID_USER_HOME"
-    ${javaEnv}
-    export GRADLE_USER_HOME=$(mktemp -d)
-    export TMPDIR=$(mktemp -d)
-    export GRADLE_OPTS="-Xmx4g -Djava.io.tmpdir=$TMPDIR -Dorg.gradle.native.dir=$TMPDIR/native -Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=1 -Dorg.gradle.vfs.watch=false -Dorg.gradle.unsafe.watch-fs=false"
-    mkdir -p $TMPDIR/native
-    printf 'org.gradle.daemon=false\norg.gradle.parallel=false\norg.gradle.workers.max=1\norg.gradle.vfs.watch=false\n' > "$GRADLE_USER_HOME/gradle.properties"
-  '';
   gradleFlags = ''-Pandroid.aapt2FromMavenOverride="$ANDROID_HOME/build-tools/35.0.0/aapt2" --no-daemon --max-workers=1 --no-parallel --console=plain'';
-  depsHash = "sha256-QgJy7ZOulynuW4OqQmkYL5OxXTB40RJuUgt12nIv6Jk=";
+  depsHash = "sha256-pl6CKcX69xdeC7fj71niCnDSgk5rPCktk5B+HSjjlBk=";
 
   apk = pkgs.stdenv.mkDerivation rec {
     pname = "rock";
-    version = "0.2.1";
+    version = "0.2.2";
     inherit src;
     nativeBuildInputs = [
       sdk
-      pkgs.jdk17
-      pkgs.gradle_9
+      jdk
+      gradle
     ];
     mitmCache = fetchGradleDeps {
       pkg = apk;
@@ -130,23 +87,22 @@ let
           }
         }
       '';
-      compress = "${nixpkgs}/pkgs/development/tools/build-managers/gradle/compress-deps-json.py";
     in
     pkgs.stdenvNoCC.mkDerivation {
       name = "rock-deps.json";
       inherit src;
-      nativeBuildInputs = with pkgs; [
-        cacert
-        coreutils
-        openssl
-        curl
-        jq
-        procps
-        gradle_9
-        jdk17
+      nativeBuildInputs = [
+        pkgs.cacert
+        pkgs.coreutils
+        pkgs.openssl
+        pkgs.curl
+        pkgs.jq
+        pkgs.procps
+        gradle
+        jdk
         sdk
-        python3
-        mitm-cache
+        pkgs.python3
+        pkgs.mitm-cache
       ];
       buildPhase = ''
         ${gradleQuiet}
@@ -158,7 +114,7 @@ let
         MITM_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
         MITM_ADDR="$MITM_HOST:$MITM_PORT"
         mitm-cache -l"$MITM_ADDR" record \
-          --reject '\.(md5|sha(1|256|512:?):?)$' \
+          --reject '\.(md5|sha(1|256|512:?):?)$|/(group|master)-index\.xml$|/play-sdk/index/' \
           --forget-redirects-from '.*' \
           --record-text '/maven-metadata\.xml$' >mitm.log 2>&1 &
         MITM_PID=$!
@@ -185,7 +141,7 @@ let
         for i in $(seq 1 60); do
           if [ -f "$MITM_DIR/out.json" ] && jq -e 1 "$MITM_DIR/out.json" >/dev/null 2>&1; then
             echo "=== mitm captured $(jq 'keys | length' "$MITM_DIR/out.json") URLs ==="
-            python3 ${compress} "$MITM_DIR/out.json" deps.json
+            python3 ${compressDepsJson} "$MITM_DIR/out.json" deps.json
             break
           fi
           sleep 1
@@ -201,8 +157,8 @@ let
   devShell = pkgs.mkShell {
     packages = [
       sdk
-      pkgs.jdk17
-      pkgs.gradle_9
+      jdk
+      gradle
     ];
     shellHook = javaEnv;
   };

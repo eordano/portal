@@ -11,7 +11,7 @@ from unittest import mock
 import websockets
 
 import fakes
-from fakes import final, kinds, text_stream
+from fakes import final, text_stream
 from fakes import (TURN_DONE, PortalServer, attach_bridge, collect_until_any,
                    drain_for, eventually, open_chat, recv_json)
 
@@ -112,9 +112,7 @@ class MirrorTest(AdminCase):
         async with PortalServer() as portal:
             chat = await open_chat(portal, 'mir')
             admin, _ = await open_admin(portal)
-            await chat.send(json.dumps({"t": "chat", "text": "status?"}))
-            frames = await collect_until_any(chat, TURN_DONE)
-            self.assertNotIn('chat_err', kinds(frames))
+            await fakes.chat_turn(self, chat, "status?")
             acts = await activity_until(admin, 'chat_final')
             self.assertTrue(all(a['room'] == 'mir' for a in acts), acts)
             inner = [a['frame']['t'] for a in acts]

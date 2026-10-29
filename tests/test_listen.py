@@ -10,7 +10,7 @@ import websockets
 from websockets.asyncio.client import connect
 
 import fakes
-from fakes import final, kinds, text_stream
+from fakes import final, text_stream
 from fakes import (TURN_DONE, REPLY, WHOLE, FakeSpeaches, PortalServer,
                    collect_until_any, open_chat, recv_json)
 
@@ -79,9 +79,7 @@ class ListenLaneTest(ListenCase):
         async with fakes.voice(audio=pcm) as (speaches, portal):
             chat = await open_chat(portal, 'l2')
             listen = await self.open_listen(portal, speaches, 'l2')
-            await chat.send(json.dumps({"t": "chat", "text": "how long"}))
-            frames = await collect_until_any(chat, TURN_DONE)
-            self.assertNotIn('chat_err', kinds(frames))
+            frames = await fakes.chat_turn(self, chat, "how long")
             self.assertEqual(final(frames), WHOLE)
 
             got = await drain_all(listen, 1.5)
@@ -155,13 +153,11 @@ class ListenLaneTest(ListenCase):
     async def test_a_listen_lane_switches_meta_mode_on(self):
         self.fake.push_sse(text_stream(REPLY))
         async with FakeSpeaches() as speaches, PortalServer() as portal:
-            with mock.patch.object(server, 'SPEACHES_WS', speaches.url), \
-                 mock.patch.object(server, 'META_ON', True):
+            with mock.patch.multiple(server, SPEACHES_WS=speaches.url,
+                                             META_ON=True):
                 chat = await open_chat(portal, 'l6')
                 listen = await self.open_listen(portal, speaches, 'l6')
-                await chat.send(json.dumps({"t": "chat", "text": "hi"}))
-                frames = await collect_until_any(chat, TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                await fakes.chat_turn(self, chat, "hi")
                 await listen.close()
                 await chat.close()
         offered = self.fake.requests[0]['payload']['tools']
@@ -212,9 +208,7 @@ class ListenLaneTest(ListenCase):
             await asyncio.wait_for(speaches.disconnected.wait(), 3.0)
             self.assertIsNone(server.ROOMS['l8'].audio)
 
-            await chat.send(json.dumps({"t": "chat", "text": "hi"}))
-            frames = await collect_until_any(chat, TURN_DONE)
-            self.assertNotIn('chat_err', kinds(frames))
+            frames = await fakes.chat_turn(self, chat, "hi")
             self.assertEqual(final(frames), WHOLE)
             self.assertTrue(server.ROOMS['l8'].speak_q.empty())
             self.assertNotIn('tools', self.fake.requests[-1]['payload'])

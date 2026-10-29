@@ -441,8 +441,8 @@ class AnthropicThinkingTest(HttpCase):
             self.assertEqual(server.think_config()['display'], 'summarized')
 
     def test_a_budget_selects_the_older_form_and_leaves_the_answer_room(self):
-        with mock.patch.object(server, 'AGENT_THINK_BUDGET', 90000), \
-             mock.patch.object(server, 'AGENT_MAX_TOKENS', 16000):
+        with mock.patch.multiple(server, AGENT_THINK_BUDGET=90000,
+                                         AGENT_MAX_TOKENS=16000):
             cfg = server.think_config()
         self.assertEqual(cfg['type'], 'enabled')
         self.assertLess(cfg['budget_tokens'], 16000)
@@ -500,14 +500,15 @@ class OpenAiReasoningTest(HttpCase):
                                             "content": "answer"})
 
     def test_laguna_reasoning_survives_tool_rounds_and_later_user_turns(self):
+        gw = frozenset({'gateway.test'})
         for field in ('reasoning_content', 'reasoning'):
-            with self.subTest(field=field):
+            with self.subTest(field=field), mock.patch.object(server, 'SPEACHES_HOSTS', gw):
                 self.fake.push_sse([
                     openai_chunk({field: 'Search completed; next read the matching file.'}),
                     openai_chunk({'content': 'Found the file.'}),
                     openai_chunk({}, finish_reason='stop'),
                 ])
-                out = self.backend.call('sys', [], None, '', 'llm.decent.dev',
+                out = self.backend.call('sys', [], None, '', 'gateway.test',
                                         'llm-default', lambda p: None)
                 self.assertEqual(out['assistant']['reasoning_content'],
                                  'Search completed; next read the matching file.')
@@ -515,7 +516,7 @@ class OpenAiReasoningTest(HttpCase):
                 self.fake.push_sse([openai_chunk({'content': 'Continuing.'}),
                                     openai_chunk({}, finish_reason='stop')])
                 self.backend.call('sys', server.wire_history(history), None, '',
-                                  'llm.decent.dev', 'llm-default', lambda p: None)
+                                  'gateway.test', 'llm-default', lambda p: None)
                 sent = self.fake.requests[-1]['payload']['messages'][1]
                 self.assertEqual(sent['reasoning_content'], out['thinking'])
                 self.assertEqual(sent['content'], 'Found the file.')

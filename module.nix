@@ -47,6 +47,19 @@ in
       '';
     };
 
+    speachesHosts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "llm.example.org" ];
+      description = ''
+        Agent hosts that are speaches-plus gateways, handed over as
+        PORTAL_SPEACHES_HOSTS. On these the code lane defaults to the JSON
+        action loop, guided output asks for thinking explicitly, and
+        reasoning is kept in history for the llm-default/vision-default
+        aliases. Empty treats every host as a plain OpenAI-compatible API.
+      '';
+    };
+
     agentApi = lib.mkOption {
       type = lib.types.enum [
         "openai"
@@ -246,6 +259,9 @@ in
       }
       // lib.optionalAttrs (cfg.agentAllowedHosts != [ ]) {
         PORTAL_AGENT_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.agentAllowedHosts;
+      }
+      // lib.optionalAttrs (cfg.speachesHosts != [ ]) {
+        PORTAL_SPEACHES_HOSTS = lib.concatStringsSep "," cfg.speachesHosts;
       }
       // lib.optionalAttrs (cfg.stateDir != null) {
         PORTAL_DATA_DIR = "/var/lib/${cfg.stateDir}";

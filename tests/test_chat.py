@@ -11,7 +11,7 @@ from unittest import mock
 
 import fakes
 from fakes import (TURN_DONE, PortalServer, anthropic_text_stream, attach_bridge,
-                   collect_until_any, deltas, drain_for, final, kinds, open_chat,
+                   collect_until_any, deltas, drain_for, final, finish_turn, kinds, open_chat,
                    openai_chunk, recv_json, serve_tool_calls, text_stream,
                    tool_call_stream)
 
@@ -26,8 +26,7 @@ class ChatCase(fakes.AgentCase):
     async def ask(self, portal, room, text='hi'):
         ws = await open_chat(portal, room)
         await ws.send(json.dumps({"t": "chat", "text": text}))
-        frames = await collect_until_any(ws, TURN_DONE)
-        await ws.close()
+        frames = await finish_turn(ws)
         return frames
 
 
@@ -208,9 +207,7 @@ class ToolTurnTest(ChatCase):
             bridge = await attach_bridge(portal, 'c7', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             calls = await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual([c['name'] for c in calls], ['read_file', 'grep'])
@@ -244,9 +241,7 @@ class ToolTurnTest(ChatCase):
             bridge = await attach_bridge(portal, 'c8', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(final(frames), 'Read it.')
@@ -263,9 +258,7 @@ class ToolTurnTest(ChatCase):
             bridge = await attach_bridge(portal, 'c9', chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(self.fake.requests[0]['payload']['tool_choice'], 'required')
@@ -289,9 +282,7 @@ class ToolTurnTest(ChatCase):
             bridge = await attach_bridge(portal, 'sys1', chat)
             await chat.send(json.dumps({"t": "chat", "text": "what is in this folder?"}))
             await serve_tool_calls(bridge, 2)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         system = self.fake.requests[0]['payload']['messages'][0]
@@ -320,9 +311,7 @@ class ToolTurnTest(ChatCase):
                 bridge = await attach_bridge(portal, 'budget', chat)
                 await chat.send(json.dumps({"t": "chat", "text": "explore it"}))
                 await serve_tool_calls(bridge, 2)
-                frames = await collect_until_any(chat, TURN_DONE)
-                await bridge.close()
-                await chat.close()
+                frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(final(frames), 'Read two of them; docs/ is unread.')
@@ -346,9 +335,7 @@ class ToolTurnTest(ChatCase):
                 bridge = await attach_bridge(portal, 'leak', chat)
                 await chat.send(json.dumps({"t": "chat", "text": "explore it"}))
                 await serve_tool_calls(bridge, 2)
-                frames = await collect_until_any(chat, TURN_DONE)
-                await bridge.close()
-                await chat.close()
+                frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(final(frames), "Here's where I landed.")
@@ -419,9 +406,7 @@ class ToolTurnTest(ChatCase):
             await chat.send(json.dumps({"t": "chat", "text": "write hi"}))
             calls = await serve_tool_calls(bridge, 1,
                                            reply='wrote 2 bytes to notes.txt')
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual([(c['name'], c['input']) for c in calls],
@@ -459,9 +444,7 @@ class ExecBridgeTest(ChatCase):
                                          caps=self.EXEC_CAPS)
             await chat.send(json.dumps({"t": "chat", "text": "do it"}))
             calls = await serve_tool_calls(bridge, 1, reply=reply)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
         self.assertNotIn('chat_err', kinds(frames))
         return calls, frames
 
@@ -584,10 +567,9 @@ class ExecBridgeTest(ChatCase):
 class ConfigKeyTest(ChatCase):
     async def test_unapproved_host_is_rejected_before_it_changes_config(self):
         async with PortalServer() as portal:
-            with mock.patch.object(server, 'AGENT_KEY', 'sk-server-secret'), \
-                 mock.patch.object(server, 'AGENT_HOST', 'api.example.com'), \
-                 mock.patch.object(server, 'AGENT_ALLOWED_HOSTS',
-                                   frozenset({'api.example.com'})):
+            with mock.patch.multiple(server, AGENT_KEY='sk-server-secret',
+                                     AGENT_HOST='api.example.com',
+                                     AGENT_ALLOWED_HOSTS=frozenset({'api.example.com'})):
                 ws = await open_chat(portal, 'k1')
                 await ws.send(json.dumps({'t': 'config', 'host': 'evil.tld'}))
                 err = await recv_json(ws)
@@ -599,10 +581,9 @@ class ConfigKeyTest(ChatCase):
         self.fake.push_sse(text_stream(['custom']))
         self.fake.push_sse(text_stream(['default']))
         async with PortalServer() as portal:
-            with mock.patch.object(server, 'AGENT_KEY', 'sk-server-secret'), \
-                 mock.patch.object(server, 'AGENT_HOST', 'api.example.com'), \
-                 mock.patch.object(server, 'AGENT_ALLOWED_HOSTS',
-                                   frozenset({'api.example.com', 'custom.example.com'})):
+            with mock.patch.multiple(server, AGENT_KEY='sk-server-secret',
+                                     AGENT_HOST='api.example.com',
+                                     AGENT_ALLOWED_HOSTS=frozenset({'api.example.com', 'custom.example.com'})):
                 custom = await open_chat(portal, 'k2')
                 default = await open_chat(portal, 'k2')
                 await custom.send(json.dumps({
@@ -647,7 +628,7 @@ class RoomPromptTest(ChatCase):
             await setter.close()
             await other.close()
         self.assertEqual(ack, {"t": "prompt_ok", "chars": 18, "skills": ["haiku"],
-                               "compact": server.COMPACT_TOKENS, "code": False})
+                               "compact": server.COMPACT_TOKENS, "code": False, "web": False})
         self.assertEqual(theirs, ack)
         payload = self.fake.requests[0]['payload']
         system = payload.get('system') or payload['messages'][0]['content']
@@ -657,8 +638,8 @@ class RoomPromptTest(ChatCase):
 
     async def test_an_empty_prompt_frame_clears_the_room_and_sizes_are_bounded(self):
         async with PortalServer() as portal:
-            with mock.patch.object(server, 'PROMPT_MAX_CHARS', 10), \
-                 mock.patch.object(server, 'SKILLS_MAX', 1):
+            with mock.patch.multiple(server, PROMPT_MAX_CHARS=10,
+                                             SKILLS_MAX=1):
                 ws = await open_chat(portal, 'p2')
                 await ws.send(json.dumps({
                     "t": "prompt", "text": "x" * 50,
@@ -672,9 +653,9 @@ class RoomPromptTest(ChatCase):
                 cleared = await recv_json(ws)
                 await ws.close()
         self.assertEqual(ack, {"t": "prompt_ok", "chars": 10, "skills": ["a"],
-                               "compact": server.COMPACT_TOKENS, "code": False})
+                               "compact": server.COMPACT_TOKENS, "code": False, "web": False})
         self.assertEqual(cleared, {"t": "prompt_ok", "chars": 0, "skills": [],
-                                   "compact": server.COMPACT_TOKENS, "code": False})
+                                   "compact": server.COMPACT_TOKENS, "code": False, "web": False})
         self.assertEqual((room.prompt, room.skills), ('', []))
 
     async def test_a_json_infinity_budget_means_the_default_not_a_dead_socket(self):
@@ -687,7 +668,7 @@ class RoomPromptTest(ChatCase):
             ack = await recv_json(ws)
             await ws.close()
         self.assertEqual(ack, {"t": "prompt_ok", "chars": 2, "skills": [],
-                               "compact": server.COMPACT_TOKENS, "code": False})
+                               "compact": server.COMPACT_TOKENS, "code": False, "web": False})
 
 
 def completion(text):
@@ -724,8 +705,7 @@ class AutoCompactTest(ChatCase):
                                       "compact_tokens": 800}))
             self.assertEqual((await recv_json(ws))['compact'], 800)
             await ws.send(json.dumps({"t": "chat", "text": "question 8"}))
-            frames = await collect_until_any(ws, TURN_DONE)
-            await ws.close()
+            frames = await finish_turn(ws)
         self.assertEqual(kinds(frames)[:3], ['history', 'compacted', 'chat_start'])
         self.assertIs(frames[0]['reset'], True)
         self.assertIs(frames[0]['compact'], True,
@@ -765,8 +745,7 @@ class AutoCompactTest(ChatCase):
             self.fake.push_json(completion(''))
             self.fake.push_sse(text_stream(['Still fine.']))
             await ws.send(json.dumps({"t": "chat", "text": "again"}))
-            frames = await collect_until_any(ws, TURN_DONE)
-            await ws.close()
+            frames = await finish_turn(ws)
         self.assertEqual(kinds(frames)[0], 'chat_start')
         self.assertEqual(final(frames), 'Still fine.')
         self.assertEqual(len(room.history), 20)
@@ -848,8 +827,7 @@ class AutoCompactTest(ChatCase):
             # summary calls, the turn just runs.
             room.compact_tokens = 1
             await ws.send(json.dumps({"t": "chat", "text": "question 10"}))
-            third = await collect_until_any(ws, TURN_DONE)
-            await ws.close()
+            third = await finish_turn(ws)
         self.assertEqual(kinds(second)[:2], ['history', 'compacted'])
         head = room.history[0]['content']
         self.assertTrue(head.startswith('[conversation summary] Second summary.'))
@@ -891,8 +869,8 @@ class TokenCountTest(unittest.TestCase):
             with open(fake, 'w') as f:
                 f.write('#!/bin/sh\nshift 2\nfor f in "$@"; do printf "%8d %s\\n" $(wc -w < "$f") "$f"; done\n')
             os.chmod(fake, 0o755)
-            with mock.patch.object(server, 'TOKENCOUNT', fake), \
-                 mock.patch.object(server, 'AGENT_API', 'anthropic'):
+            with mock.patch.multiple(server, TOKENCOUNT=fake,
+                                             AGENT_API='anthropic'):
                 counts, model = server.count_tokens(['one two three', '', 'cuatro cinco'])
         self.assertEqual((counts, model), ([3, 0, 2], 'claude'))
 
@@ -916,12 +894,12 @@ class TokenCountTest(unittest.TestCase):
             with open(skipper, 'w') as f:
                 f.write('#!/bin/sh\nshift 3\nfor f in "$@"; do printf "%8d %s\\n" $(wc -w < "$f") "$f"; done\n')
             os.chmod(skipper, 0o755)
-            with mock.patch.object(server, 'TOKENCOUNT', fake), \
-                 mock.patch.object(server, 'AGENT_API', 'anthropic'):
+            with mock.patch.multiple(server, TOKENCOUNT=fake,
+                                             AGENT_API='anthropic'):
                 self.assertEqual(server.count_tokens(['one\0two three']),
                                  ([2], 'claude'))
-            with mock.patch.object(server, 'TOKENCOUNT', skipper), \
-                 mock.patch.object(server, 'AGENT_API', 'anthropic'):
+            with mock.patch.multiple(server, TOKENCOUNT=skipper,
+                                             AGENT_API='anthropic'):
                 counts, model = server.count_tokens(['12345678', 'one two'])
         self.assertEqual((counts, model), ([2, 2], 'claude'),
                          'the skipped first text is its own estimate, the '
@@ -988,9 +966,7 @@ class ContextRingTest(ChatCase):
                 bridge = await attach_bridge(portal, 'cx2', chat)
                 await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
                 await serve_tool_calls(bridge, 2)
-                frames = await collect_until_any(chat, TURN_DONE)
-                await bridge.close()
-                await chat.close()
+                frames = await finish_turn(chat, bridge)
         self.assertNotIn('chat_err', kinds(frames))
         mid = [f for f in frames if f.get('t') == 'context']
         self.assertEqual(len(mid), 1, 'one refresh per tool round')
@@ -1319,10 +1295,7 @@ class RewindTest(ChatCase):
                 frame = await recv_json(ws)
                 self.assertIs(frame['reset'], True)
                 self.fake.push_sse(anthropic_text_stream('Third answer.'))
-                await ws.send(json.dumps({"t": "chat", "text": "three"}))
-                frames = await collect_until_any(ws,
-                                                 TURN_DONE)
-                self.assertNotIn('chat_err', kinds(frames))
+                frames = await fakes.chat_turn(self, ws, "three")
                 await ws.close()
         msgs = self.fake.requests[-1]['payload']['messages']
         roles = [m['role'] for m in msgs]
@@ -1472,10 +1445,9 @@ class ModelsRequestTest(ChatCase):
     async def test_a_draft_naming_the_default_host_reuses_the_server_key(self):
         self.fake.push_json({'data': [{'id': 'm-1'}, {'id': 'm-2'}]})
         async with PortalServer() as portal:
-            with mock.patch.object(server, 'AGENT_KEY', 'sk-server-secret'), \
-                 mock.patch.object(server, 'AGENT_HOST', 'api.example.com'), \
-                 mock.patch.object(server, 'AGENT_ALLOWED_HOSTS',
-                                   frozenset({'api.example.com'})):
+            with mock.patch.multiple(server, AGENT_KEY='sk-server-secret',
+                                     AGENT_HOST='api.example.com',
+                                     AGENT_ALLOWED_HOSTS=frozenset({'api.example.com'})):
                 ws = await open_chat(portal, 'md1')
                 await ws.send(json.dumps({'t': 'models', 'host': 'api.example.com'}))
                 got = await recv_json(ws)
@@ -1490,11 +1462,9 @@ class ModelsRequestTest(ChatCase):
     async def test_a_draft_api_outside_backends_falls_back_to_the_server_api(self):
         self.fake.push_json({'data': [{'id': 'claude-x'}]})
         async with PortalServer() as portal:
-            with mock.patch.object(server, 'AGENT_API', 'anthropic'), \
-                 mock.patch.object(server, 'AGENT_KEY', 'sk-server-secret'), \
-                 mock.patch.object(server, 'AGENT_HOST', 'api.example.com'), \
-                 mock.patch.object(server, 'AGENT_ALLOWED_HOSTS',
-                                   frozenset({'api.example.com'})):
+            with mock.patch.multiple(server, AGENT_API='anthropic', AGENT_KEY='sk-server-secret',
+                                     AGENT_HOST='api.example.com',
+                                     AGENT_ALLOWED_HOSTS=frozenset({'api.example.com'})):
                 ws = await open_chat(portal, 'md2')
                 await ws.send(json.dumps({'t': 'models', 'api': 'grpc'}))
                 got = await recv_json(ws)
@@ -1514,9 +1484,8 @@ class ModelsRequestTest(ChatCase):
             return ['m-' + asked['host']]
 
         async with PortalServer() as portal:
-            with mock.patch.object(server, 'list_models', slow_list), \
-                 mock.patch.object(server, 'AGENT_ALLOWED_HOSTS',
-                                   frozenset({'llm.test', 'llm2.test'})):
+            with mock.patch.multiple(server, list_models=slow_list,
+                                             AGENT_ALLOWED_HOSTS=frozenset({'llm.test', 'llm2.test'})):
                 ws = await open_chat(portal, 'md3')
                 await ws.send(json.dumps({'t': 'models', 'host': 'llm.test'}))
                 for _ in range(300):
@@ -1819,9 +1788,7 @@ class ToolArgumentTest(ChatCase):
             bridge = await attach_bridge(portal, room, chat)
             await chat.send(json.dumps({"t": "chat", "text": "read a.txt"}))
             served = await serve_tool_calls(bridge, bridge_calls)
-            frames = await collect_until_any(chat, TURN_DONE)
-            await bridge.close()
-            await chat.close()
+            frames = await finish_turn(chat, bridge)
         return frames, served
 
     async def test_an_undeclared_argument_never_reaches_the_bridge_and_is_forgotten_after_the_retry(self):
@@ -1926,9 +1893,7 @@ class MultiClientTest(ChatCase):
             b = await open_chat(portal, 'mc1')
             await a.send(json.dumps({"t": "chat", "text": "hi from a"}))
             fa = await collect_until_any(a, TURN_DONE)
-            fb = await collect_until_any(b, TURN_DONE)
-            await a.close()
-            await b.close()
+            fb = await finish_turn(b, a)
         for frames in (fa, fb):
             self.assertEqual(deltas(frames), "Hello both.")
             self.assertEqual(final(frames), "Hello both.")
@@ -1973,8 +1938,7 @@ class MultiClientTest(ChatCase):
             while opened.get('t') != 'chat_start':
                 opened = await recv_json(b)
             await a.close()
-            fb = await collect_until_any(b, TURN_DONE)
-            await b.close()
+            fb = await finish_turn(b)
         self.assertNotIn('chat_err', kinds(fb))
         self.assertEqual(final(fb), "still here.")
 
@@ -2021,9 +1985,7 @@ class MultiClientTest(ChatCase):
             new = await portal.connect('bridge', 'mc5')
             await new.send(json.dumps({"t": "hello", "root": "/srv/project",
                                        "write": False, "tools": fakes.BRIDGE_TOOLS}))
-            frames = await collect_until_any(chat, TURN_DONE)
-            await new.close()
-            await chat.close()
+            frames = await finish_turn(chat, new)
         self.assertNotIn('chat_err', kinds(frames))
         res = fakes.tool_results(frames, 'read_file')[0]
         self.assertFalse(res['ok'])

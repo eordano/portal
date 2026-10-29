@@ -339,8 +339,8 @@ class AutoAnswerTest(AudioCase):
                   "Nothing else to report."]
         self.fake.push_sse(text_stream(opener))
         async with FakeSpeaches() as speaches, PortalServer() as portal:
-            with mock.patch.object(server, 'SPEACHES_WS', speaches.url), \
-                 mock.patch.object(server, 'SPEAK_FIRST_CHARS', 4):
+            with mock.patch.multiple(server, SPEACHES_WS=speaches.url,
+                                             SPEAK_FIRST_CHARS=4):
                 chat = await open_chat(portal, 'm4')
                 audio = await self.open_audio(portal, speaches, 'm4')
                 await speaches.send(transcript_event('did it build'))
@@ -499,8 +499,8 @@ class SpeakTimeoutTest(SpeakQueueTest):
     async def test_a_silent_upstream_unwedges_the_queue_after_speak_timeout(self):
         self.fake.push_sse(text_stream(REPLY))
         async with FakeSpeaches(auto_done=False) as speaches, PortalServer() as portal:
-            with mock.patch.object(server, 'SPEACHES_WS', speaches.url), \
-                 mock.patch.object(server, 'SPEAK_TIMEOUT', 0.6):
+            with mock.patch.multiple(server, SPEACHES_WS=speaches.url,
+                                             SPEAK_TIMEOUT=0.6):
                 audio = await self.open_audio(portal, speaches, 'to1')
                 await speaches.send(transcript_event('how long did it take'))
 
@@ -642,9 +642,9 @@ class VoicesSingleFlightTest(unittest.IsolatedAsyncioTestCase):
             server._VOICES_CACHE[1] = ['alloy']
             return ['alloy']
 
-        with mock.patch.object(server, '_VOICES_CACHE', [0.0, []]), \
-             mock.patch.object(server, '_VOICES_LOCK', asyncio.Lock()), \
-             mock.patch.object(server, 'list_voices', probe):
+        with mock.patch.multiple(server, _VOICES_CACHE=[0.0, []],
+                                         _VOICES_LOCK=asyncio.Lock(),
+                                         list_voices=probe):
             got = await asyncio.gather(*[server.voices_cached() for _ in range(5)])
         self.assertEqual(calls, [1])
         self.assertEqual(got, [['alloy']] * 5)

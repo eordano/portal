@@ -533,6 +533,20 @@ async def collect_until_any(ws, kinds, timeout=5.0):
             return out
 
 
+async def chat_turn(case, chat, text):
+    await chat.send(json.dumps({"t": "chat", "text": text}))
+    frames = await collect_until_any(chat, TURN_DONE)
+    case.assertNotIn('chat_err', kinds(frames))
+    return frames
+
+
+async def finish_turn(chat, *socks):
+    frames = await collect_until_any(chat, TURN_DONE)
+    for ws in (*socks, chat):
+        await ws.close()
+    return frames
+
+
 def tool_results(frames, name):
     """The tool_result frames one named tool produced, in arrival order."""
     return [f for f in frames if f.get('t') == 'tool_result'

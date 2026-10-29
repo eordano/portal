@@ -1,7 +1,7 @@
 """Opt-in live Portal coding trials (real LLM; isolated files and simulated audio).
 
 Run from projects/portal: nix develop --command python3 tests/live_code.py
---out /tmp/portal-live-run. No live patches are activated. Each case gets
+--host llm.example.org --out /tmp/portal-live-run. No live patches are activated. Each case gets
 12 tool rounds and 4096 output tokens per call; production defaults are larger.
 """
 
@@ -195,10 +195,11 @@ async def run(args):
     fakes.reset_rooms()
     env = dict(DATA_DIR=str(out / 'data'), CODE_TOKEN='local-evaluation', STATIC_DIR=static,
                PRISTINE_DIR=fixture, OVERLAY=None, TRAJECTORY=None,
-               AGENT_API='openai', AGENT_HOST='llm.decent.dev', AGENT_MODEL=args.model,
+               AGENT_API='openai', AGENT_HOST=args.host, AGENT_MODEL=args.model,
                AGENT_KEY='', AGENT_STREAM=True, META_ON=True, META_STEPS=12,
                AGENT_MAX_TOKENS=4096, AGENT_THINK=False, TOKENCOUNT='', FETCH_PROXY='',
-               KAGI_KEY='', SPEAK_MIN_CHARS=10)
+               KAGI_KEY='', SPEAK_MIN_CHARS=10,
+               SPEACHES_HOSTS=frozenset({args.host} if args.speaches else ()))
     with mock.patch.multiple(server, **env), mock.patch.object(server, '_post_sse', measured_sse), \
          mock.patch.object(server, 'patch_put', maybe_stale):
         async with fakes.FakeSpeaches() as speaches, fakes.PortalServer() as portal:
@@ -266,6 +267,9 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', choices=PROMPTS, help='omit to run all four cases')
+    parser.add_argument('--host', required=True, help='OpenAI-compatible agent host')
+    parser.add_argument('--speaches', action='store_true',
+                        help='the host is a speaches-plus gateway (PORTAL_SPEACHES_HOSTS profile)')
     parser.add_argument('--model', default='llm-default')
     parser.add_argument('--out', required=True, help='new directory for fixtures and traces')
     args = parser.parse_args()
@@ -277,7 +281,8 @@ def main():
     for case in ('whitespace', 'tool_labels', 'rate', 'stale_rate'):
         with (out / (case + '.log')).open('w') as log:
             proc = subprocess.run([sys.executable, str(Path(__file__).resolve()),
-                                   '--case', case, '--model', args.model,
+                                   '--case', case, '--model', args.model, '--host', args.host,
+                                   *(['--speaches'] if args.speaches else []),
                                    '--out', str(out / case)], stdout=log, stderr=subprocess.STDOUT)
         path = out / case / 'report.json'
         report = json.loads(path.read_text()) if path.exists() else {

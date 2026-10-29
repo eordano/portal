@@ -81,6 +81,11 @@ Configuration is entirely environment variables:
 | `PORTAL_META_STEPS` | `50` | Tool rounds per voice-lane turn; the model is expected to call `end_turn` well before the cap |
 | `PORTAL_SUBAGENTS_MAX` / `PORTAL_SUBAGENT_STEPS` | `4` / `8` | Sub-agents one `spawn_agents` call may run at once, and the tool rounds each gets |
 | `PORTAL_SUBAGENT_TIMEOUT` | `600` | Seconds before a sub-agent is abandoned and its report replaced by the failure |
+| `PORTAL_ROUTER_URL` / `PORTAL_ROUTER_MODEL` / `PORTAL_ROUTER_TIMEOUT` | unset / provider default / `5` | System One endpoint, model name and timeout for one tool decision per turn. Unset means no router call |
+| `PORTAL_ROUTER_PROVIDER` | `kev` | `kev` or `clm`; CLM requests prefix each tool description with its name because CLM embeds description text rather than option keys. The default model is `kev-latest` or `clm-latest` respectively |
+| `PORTAL_ROUTER_MODE` | `shadow` | `shadow` records the router's pick beside the first tool the agent chose without changing the turn. `active` waits for the router before the first agent call: `none` gives the agent no tools for the turn; a tool name offers and requires only that tool on the first call, then restores the normal tool list. If the router is unavailable or returns an unknown tool, the existing agent behavior applies. Router events record the mode and whether the pick was applied |
+| `PORTAL_ROUTER_SHADOW_URL` / `PORTAL_ROUTER_SHADOW_MODEL` / `PORTAL_ROUTER_SHADOW_PROVIDER` | unset / provider default / `kev` | A second System One router asked on the same turns and only recorded (its own `router` event, `mode: shadow`, never applied). Set the shadow provider to `clm` to compare a CLM checkpoint beside the serving Kev model |
+| `PORTAL_PROJECT_INSTRUCTIONS_MAX_CHARS` | `20000` | Cap on the `AGENTS.md` (else `CLAUDE.md`, following a one-line `@file` include) a bridge reads from its folder on connect and portal puts in the system prompt while that bridge is connected |
 | `PORTAL_TOOL_DELTA_EVERY` | `0.15` | Seconds between `tool_delta` frames while a tool call's arguments stream in; first fragment and completed document always go |
 | `PORTAL_AGENT_RETRIES` / `PORTAL_AGENT_RETRY_DELAY` | `2` / `0.8` | Retries, and their growing pause, for a call that fails transiently |
 | `PORTAL_AGENT_WARMUP_WAIT` / `PORTAL_AGENT_WARMUP_POLL` | `180` / `5` | How long a turn waits out an upstream that is still loading its models, and how often it re-asks while it does |
@@ -226,7 +231,7 @@ group of tools, and nothing outside `--root` is reachable without one:
 `--mcp` (repeatable) starts or dials a [Model Context Protocol](https://modelcontextprotocol.io)
 server and forwards its tools under their own schemas: `--mcp "unity-explorer-mcp"`
 runs a stdio server, `--mcp "https://host/mcp"` speaks streamable HTTP, and
-`--mcp "unity=npx -y some-mcp"` names the server explicitly (the name is also
+`--mcp "unity=pnpm dlx some-mcp@1.2.3"` names the server explicitly (the name is also
 the middle of every tool name). Tool results come back as text; image blocks
 are described, not shown.
 
@@ -292,7 +297,7 @@ The sheet shows a command for the current room; run it from
 `static/` on the machine hosting your tmux sessions:
 
 ```sh
-node connect.mjs --server wss://portal.decent.dev --room YOUR_PRIVATE_ROOM --root . --tmux --claude --codex
+node connect.mjs --server wss://portal.example.org --room YOUR_PRIVATE_ROOM --root . --tmux --claude --codex
 ```
 
 Keep the bridge running and approve tool requests in its terminal. Once
@@ -540,7 +545,8 @@ proposals must parse their Python and JavaScript before being saved, and stay
 disabled. The packaged server includes Node.js for syntax checking; direct
 Python runs can set `PORTAL_NODE` or put `node` on `PATH`.
 
-For `llm.decent.dev`, code work switches after the first code tool to a
+For hosts listed in `PORTAL_SPEACHES_HOSTS` (speaches-plus gateways; the
+module's `speachesHosts`), code work switches after the first code tool to a
 focused JSON action loop that bypasses the gateway's native tool parser.
 It retains the system instructions and translates actions into the same
 validated dispatcher. A schema constrains action fields, and this gateway
@@ -562,10 +568,11 @@ or malformed responses get two bounded recovery attempts.
 Run the live acceptance suite explicitly (requires network access):
 
 ```sh
-nix develop --command python3 tests/live_code.py --out /tmp/portal-live-run
+nix develop --command python3 tests/live_code.py --host llm.example.org --out /tmp/portal-live-run
 ```
 
-It tests four isolated cases against `llm.decent.dev` (`llm-default`): composer
+It tests four isolated cases against `--host` (`llm-default`; add `--speaches`
+for a speaches-plus gateway): composer
 whitespace and attachments, activity summaries, rate clamping, and stale-edit
 recovery. It uses the actual agent/WebSocket loop and real LLM responses;
 only audio is simulated. Each baseline must fail, and proposals must parse
