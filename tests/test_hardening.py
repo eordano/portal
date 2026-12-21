@@ -18,15 +18,12 @@ from fakes import (PortalServer, collect_until_any, open_chat, recv_json)
 
 import server
 
-
-
 class ServerCase(fakes.AgentCase):
     ENV = dict(SPEACHES_WS='')
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
         server.ADMIN_OBSERVERS.clear()
-
 
 class OriginTest(ServerCase):
     """A WebSocket handshake is not subject to the same-origin policy, so
@@ -70,9 +67,6 @@ class OriginTest(ServerCase):
 
     def test_origin_ok_reads_host_not_a_configured_name(self):
         def req(headers):
-            # Header reads go through first_header, which asks for every value
-            # a name carries: a proxy that duplicates Host must not turn a
-            # policy decision into a 500.
             return mock.Mock(headers=mock.Mock(
                 get_all=lambda name: ([headers[name]] if name in headers
                                       else [])))
@@ -80,12 +74,8 @@ class OriginTest(ServerCase):
             req({'Origin': 'https://p.example', 'Host': 'p.example'})))
         self.assertFalse(server.origin_ok(
             req({'Origin': 'https://evil.example', 'Host': 'p.example'})))
-        # A proxy that rewrites Host to its upstream address makes every
-        # browser session look cross-origin; that name belongs in the
-        # allowlist, and without it the refusal is the honest answer.
         self.assertFalse(server.origin_ok(
             req({'Origin': 'https://p.example', 'Host': '127.0.0.1:1799'})))
-
 
 class AdminTokenTest(ServerCase):
     """The loopback check is not a boundary behind a reverse proxy: a proxy
@@ -135,11 +125,9 @@ class AdminTokenTest(ServerCase):
             self.assertFalse(server.admin_token_ok(''))
             self.assertFalse(server.admin_token_ok(None))
 
-
 def connect_admin(portal, token):
     return websockets.asyncio.client.connect(
         '%s/?intent=admin&token=%s' % (portal.url, token), ping_interval=None)
-
 
 class HistoryCapTest(ServerCase):
     """The live history is bounded, and the bound must not cut inside a tool
@@ -225,7 +213,6 @@ class HistoryCapTest(ServerCase):
         for a, b in zip(msgs, msgs[1:]):
             self.assertNotEqual(a['role'], b['role'], 'roles alternate')
 
-
 class ResetTest(ServerCase):
     async def test_reset_is_refused_while_a_turn_runs(self):
         """Guarded like the rewind beside it: a clear landing mid-turn lets
@@ -267,7 +254,6 @@ class ResetTest(ServerCase):
             await other.close()
             await ws.close()
 
-
 class OddFieldTest(ServerCase):
     """A JSON document can put a bool or a number where a string belongs.
     `(x or "").strip()` raises AttributeError on those, outside the
@@ -289,7 +275,6 @@ class OddFieldTest(ServerCase):
                                       "api": 5}))
             msg = await recv_json(ws)
             self.assertIn(msg['t'], ('config_ok', 'config_err'))
-            # Still alive: the socket answers the next message.
             await ws.send(json.dumps({"t": "reset"}))
             self.assertIn('reset_ok',
                           kinds(await collect_until_any(ws, {'history'})))
@@ -306,7 +291,6 @@ class OddFieldTest(ServerCase):
             await ws.close()
         sent = self.fake.requests[-1]['payload']['messages']
         self.assertEqual(sent[-1]['content'], '12')
-
 
 class SessionStartTest(unittest.TestCase):
     """The dictation loops exit on `alive`, which a second start never
@@ -329,7 +313,6 @@ class SessionStartTest(unittest.TestCase):
             self.assertEqual(after_five, after_one)
         finally:
             loop.close()
-
 
 class RoomSweepTest(ServerCase):
     """Rooms are created on demand by name and nothing authenticates that
@@ -356,7 +339,6 @@ class RoomSweepTest(ServerCase):
         server.get_room('fresh')
         with mock.patch.object(server, 'ROOM_TTL', 3600.0):
             self.assertEqual(server.idle_rooms(), [])
-
 
 if __name__ == '__main__':
     unittest.main()

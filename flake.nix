@@ -23,47 +23,25 @@
           inherit pkgs nixpkgs;
           androidOverlay = android-nixpkgs.overlays.default;
         };
-      # The Android app, Linux only: the SDK derivations are Linux builds.
-      android =
-        pkgs:
-        nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
-          import ./android {
-            inherit pkgs;
-            androidEnv = mkAndroidEnv pkgs;
-          }
-        );
     in
     {
       lib = {
         inherit mkAndroidEnv;
       };
 
-      packages = forAll (
-        pkgs:
-        rec {
-          portal = pkgs.callPackage ./. { };
-          default = portal;
-        }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          android = (android pkgs).apk;
-          android-deps = (android pkgs).depsUpdate;
-        }
-      );
+      packages = forAll (pkgs: rec {
+        portal = pkgs.callPackage ./. { };
+        default = portal;
+      });
 
-      devShells = forAll (
-        pkgs:
-        {
-          default = pkgs.mkShell {
-            packages = [
-              (pkgs.python3.withPackages (ps: [ ps.websockets ]))
-              pkgs.nodejs_26
-            ];
-          };
-        }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          android = (android pkgs).devShell;
-        }
-      );
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            (pkgs.python3.withPackages (ps: [ ps.websockets ]))
+            pkgs.nodejs_26
+          ];
+        };
+      });
 
       checks = forAll (
         pkgs:

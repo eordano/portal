@@ -1,11 +1,40 @@
 #!/usr/bin/env node
-// Engine boundary: see the header of bridge-engine.mjs (keep the three files in sync).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+
+import { LIMITS, DESCRIPTORS, hello, listing, truncated, grepCap, grepResult,
+         writeCap, editApply, bytesCap, bytesPayload }
+  from './bridge-tools.mjs';
+import { makeConfine } from './bridge-confine.mjs';
+import { GATED, buildAgents, makeExecTools, makeEngine, patternKey, describe,
+         decisionName, findPane }
+  from './bridge-engine.mjs';
+import { MCP_PREFIX, mcpTools, startMcp } from './bridge-mcp.mjs';
+import { createTui } from './tui.mjs';
+
+export function readHead(file, maxBytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const want = Math.max(0, Math.min(stat.size, maxBytes));
+    if (want === 0) return Buffer.alloc(0);
+    const buf = Buffer.allocUnsafe(want);
+    let offset = 0;
+    while (offset < want) {
+      const n = fs.readSync(fd, buf, offset, want - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return offset === want ? buf : buf.subarray(0, offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 const HELP = `Portal console bridge — connect files, terminal panes, and agents to a room.
 
@@ -22,6 +51,7 @@ Connection:
 Capabilities (opt in; file reads inside --root are enabled by default):
   --write            Allow file writes inside --root.
   --tmux             List, read, and drive tmux panes on this machine.
+  --agy              Discover and message idle Antigravity (agy) sessions in tmux.
   --claude           Discover and message idle Claude Code sessions in tmux.
   --codex            Discover and message idle Codex sessions in tmux.
   --shell            Enable shell commands on this machine.
@@ -42,11 +72,11 @@ Permissions and operation:
 
 Examples:
   portal --server wss://portal.example.org --room YOUR_PRIVATE_ROOM --root .
-  portal --server wss://portal.example.org --room YOUR_PRIVATE_ROOM --tmux --codex --claude
+  portal --server wss://portal.example.org --room YOUR_PRIVATE_ROOM --tmux --agy --codex
   portal --agents ./agents.json --mcp 'docs=pnpm dlx some-mcp-server@1.2.3'
 
 Agent file example:
-  {"reviewer":{"argv":["claude","-p","{prompt}"]}}
+  {"reviewer":{"argv":["agy","-p","{prompt}"]}}
 
 Requires Node.js 22 or later. Run on the machine that owns the files and panes.
 Keep this process running while using Portal; Ctrl+C disconnects it.
@@ -55,8 +85,7 @@ policy. Use an unguessable room name: the room grants access to the bridge.
 Only one bridge can serve a room; a new bridge replaces the previous one.
 `;
 
-// Help must work offline, before inspecting the root, loading configuration,
-// finding executables, or enforcing the runtime's WebSocket requirement.
+async function main() {
 if (process.argv.slice(2).some(a => a === '--help' || a === '-h')) {
   console.log(HELP);
   process.exit(0);
@@ -70,7 +99,8 @@ try {
       policy: { type: 'string' }, audit: { type: 'string' },
       pane: { type: 'string' }, mcp: { type: 'string', multiple: true },
       write: { type: 'boolean' }, tmux: { type: 'boolean' },
-      shell: { type: 'boolean' }, claude: { type: 'boolean' },
+      shell: { type: 'boolean' }, agy: { type: 'boolean' },
+      claude: { type: 'boolean' },
       codex: { type: 'boolean' }, daemon: { type: 'boolean' },
       'no-pane': { type: 'boolean' }, 'allow-write': { type: 'boolean' },
     },
@@ -102,34 +132,18 @@ if (Boolean(options['allow-write'])) {
 }
 const WRITE = Boolean(options['write']);
 const TMUX = Boolean(options['tmux']);
-// --tmux drives panes through the operator's `pane` wrapper when one is on
-// PATH (or named by --pane / PORTAL_PANE); --no-pane keeps the built-in tmux
-// calls, which is also what happens when no wrapper is found.
 const PANE = TMUX && !Boolean(options['no-pane'])
   ? (arg('pane', process.env.PORTAL_PANE || '') || findPane()) : '';
 const SHELL = Boolean(options['shell']);
+const AGY = Boolean(options['agy']);
 const CLAUDE = Boolean(options['claude']);
 const CODEX = Boolean(options['codex']);
-// --daemon (auto-engaged when stdout is not a TTY) puts the engine in
-// non-interactive mode: gate() resolves every call from policy alone -- see
-// the daemon note at the top of bridge-engine.mjs for the intent.
 const DAEMON = Boolean(options['daemon']) || !process.stdout.isTTY;
 const AGENTS_PATH = arg('agents', '');
-// --mcp <spec> (repeatable) forwards an MCP server's tools; see bridge-mcp.mjs.
 const MCP_SPECS = args('mcp');
 const CONF_DIR = path.join(os.homedir(), '.config', 'portal-bridge');
 const POLICY_FILE = path.resolve(arg('policy', path.join(CONF_DIR, 'policy.json')));
 const AUDIT_FILE = path.resolve(arg('audit', path.join(CONF_DIR, 'audit.jsonl')));
-
-import { LIMITS, DESCRIPTORS, hello, listing, truncated, grepCap, grepResult,
-         writeCap, editApply, bytesCap, bytesPayload }
-  from './bridge-tools.mjs';
-import { makeConfine } from './bridge-confine.mjs';
-import { GATED, buildAgents, makeExecTools, makeEngine, patternKey, describe,
-         decisionName, findPane }
-  from './bridge-engine.mjs';
-import { MCP_PREFIX, mcpTools, startMcp } from './bridge-mcp.mjs';
-import { createTui } from './tui.mjs';
 
 const { MAX_READ, MAX_GREP_HITS } = LIMITS;
 const SKIP_DIRS = new Set(LIMITS.SKIP_DIRS);
@@ -186,14 +200,12 @@ const TOOLS = {
     run({ path: p }) {
       const file = confine(p);
       const size = fs.statSync(file).size;
-      return truncated(fs.readFileSync(file).subarray(0, MAX_READ).toString('utf8'), size);
+      return truncated(readHead(file, MAX_READ).toString('utf8'), size);
     },
   },
   read_bytes: {
     run({ path: p }) {
       const file = confine(p);
-      // The stat check runs before the read: the cap must refuse a huge
-      // file without first pulling it into memory.
       bytesCap(fs.statSync(file).size, p);
       return bytesPayload(fs.readFileSync(file), path.extname(file).toLowerCase());
     },
@@ -211,17 +223,14 @@ const TOOLS = {
         if (capped) break;
         let text;
         try {
-          const size = fs.statSync(f).size;
+          const buf = readHead(f, MAX_READ);
           files++;
-          bytes += Math.min(size, MAX_READ);
-          text = fs.readFileSync(f).subarray(0, MAX_READ).toString('utf8');
+          bytes += buf.length;
+          text = buf.toString('utf8');
         } catch { continue; }
         if (text.includes('\0')) continue;
         const lines = text.split('\n');
         for (let i = 0; i < lines.length && hits.length < MAX_GREP_HITS; i++) {
-          // Only the head of a long line is matched: a minified bundle on one
-          // 2MB line is where a backtracking pattern turns a search into a
-          // hang, and the deadline below can only be checked between lines.
           if (re.test(lines[i].slice(0, LIMITS.MAX_GREP_LINE))) {
             hits.push(`${path.relative(ROOT, f)}:${i + 1}:${lines[i].trim()}`);
           }
@@ -264,20 +273,19 @@ if (WRITE) {
 }
 
 Object.assign(TOOLS, makeExecTools({ shell: SHELL, tmux: TMUX, pane: PANE,
-                                    agents: AGENTS, claude: CLAUDE, codex: CODEX }));
+                                    agents: AGENTS, agy: AGY, claude: CLAUDE, codex: CODEX }));
 Object.assign(TOOLS, mcpTools(MCP, (line) => console.error(line)));
 
 const CAPS = ['fs'];
 if (WRITE) CAPS.push('write');
 if (TMUX) CAPS.push('tmux');
 if (SHELL) CAPS.push('shell');
+if (AGY) CAPS.push('agy');
 if (CLAUDE) CAPS.push('claude');
 if (CODEX) CAPS.push('codex');
 if (Object.keys(AGENTS).length) CAPS.push('agent');
 if (MCP.length) CAPS.push('mcp');
 
-// Every forwarded MCP tool is ask-gated like the exec tools: it runs
-// outside --root and the bridge cannot know what it does.
 const engine = makeEngine({
   caps: CAPS,
   toolNames: () => Object.keys(TOOLS),
@@ -407,3 +415,16 @@ function connect() {
 }
 
 connect();
+}
+
+const isMain = Boolean(process.argv[1]) && (() => {
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  await main();
+}

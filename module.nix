@@ -253,6 +253,10 @@ in
         PORTAL_AGENT_API = cfg.agentApi;
         PORTAL_SPEACHES_URL = cfg.speachesUrl;
         PORTAL_STT_MODEL = cfg.sttModel;
+        PORTAL_EARLY_SAY = "1";
+        PORTAL_SPECULATIVE = "1";
+        PORTAL_COMPACT_TOKENS = "400000";
+        PORTAL_TOKEN_MODEL = "qwen4";
       }
       // lib.optionalAttrs (cfg.upstreamHosts != [ ]) {
         PORTAL_UPSTREAM = lib.concatStringsSep "," cfg.upstreamHosts;

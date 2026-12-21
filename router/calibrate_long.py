@@ -11,7 +11,6 @@ import dataclasses
 import json
 import sys
 
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True)
@@ -50,7 +49,6 @@ def main():
                                                "max_state": a.max_state, "nll_raw": raw, "nll_fitted": fit}}
     write_meta(a.run, dataclasses.replace(meta, temperature=t, extra=extra))
     print(json.dumps({"temperature": t, "n": len(rows), "nll_raw": round(raw, 4), "nll_fitted": round(fit, 4)}))
-
 
 if __name__ == "__main__":
     main()

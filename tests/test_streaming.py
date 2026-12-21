@@ -9,7 +9,6 @@ from fakes import HttpCase, openai_chunk, sse_body
 
 import server
 
-
 RECORDED_OPENAI_TOOL_MESSAGE = {
     "role": "assistant",
     "content": None,
@@ -65,7 +64,6 @@ ANTHROPIC_PING_AND_EMPTY_TOOL = [
     {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
     {"type": "message_stop"},
 ]
-
 
 class PostSseTest(HttpCase):
 
@@ -125,7 +123,6 @@ class PostSseTest(HttpCase):
         self.assertEqual(req['headers']['Accept'], 'text/event-stream')
         self.assertEqual(req['payload'], {"a": 1})
 
-
 class OpenAiStreamTest(HttpCase):
     BACKEND = server.OpenAIBackend
 
@@ -181,7 +178,6 @@ class OpenAiStreamTest(HttpCase):
         self.fake.push_sse([openai_chunk({"content": "x"})])
         self.backend.call('sys', [], None, 'k', 'llm.test', 'm', lambda p: None)
         self.assertIs(self.fake.requests[0]['payload']['stream'], True)
-
 
 class AnthropicStreamTest(HttpCase):
     BACKEND = server.AnthropicBackend
@@ -243,7 +239,6 @@ class AnthropicStreamTest(HttpCase):
         self.assertEqual(out['text'], 'plain')
         self.assertNotIn('stream', self.fake.requests[0]['payload'])
 
-
 class SentenceCutTest(unittest.TestCase):
     def cut(self, text, minimum=10):
         with mock.patch.object(server, 'SPEAK_MIN_CHARS', minimum):
@@ -256,6 +251,84 @@ class SentenceCutTest(unittest.TestCase):
     def test_no_cut_below_the_minimum(self):
         text = 'Short. But the rest keeps going for a while now.'
         self.assertEqual(self.cut(text, minimum=40), 0)
+
+    def test_keeps_a_time_abbreviation_and_a_title_with_the_words_that_follow(self):
+        text = 'I set the alarm for 8 p.m. Uruguay time for Dr. Silva. It is ready.'
+        self.assertEqual(text[:self.cut(text)], 'I set the alarm for 8 p.m. Uruguay time for Dr. Silva.')
+        self.assertEqual(self.cut('I set the alarm for 8 p.m. '), 0)
+        self.assertEqual(self.cut(
+            'Done — I set a reminder for 8 p.m. Uruguay time, which is 00:00 here, about 17 minutes from now.'
+        ), 0)
+        self.assertEqual(self.cut('The meeting starts at 9 a.m. CET and runs for an hour.'), 0)
+        self.assertEqual(self.cut('Meet at 8p.m. Uruguay time for dinner.'), 0)
+        self.assertEqual(self.cut('Done at 8 p.m. Anything else?'), 0)
+        with_nl = 'Done at 8 p.m.\nAnything else?'
+        self.assertEqual(with_nl[:self.cut(with_nl)], 'Done at 8 p.m.\n')
+        with_q = 'Done at 8 p.m. Anything else? Let me know.'
+        self.assertEqual(with_q[:self.cut(with_q)], 'Done at 8 p.m. Anything else?')
+
+    def test_skips_dotted_abbreviations_titles_units_and_months(self):
+        cases = [
+            ('We accept U.S. dollars and U.K. pounds here. That is all.',
+             'We accept U.S. dollars and U.K. pounds here.'),
+            ('She moved to the U.S.A. last year. Now she works there.',
+             'She moved to the U.S.A. last year.'),
+            ('She earned a Ph.D. in physics from MIT. Now she teaches.',
+             'She earned a Ph.D. in physics from MIT.'),
+            ('Bring tools, e.g. a wrench, i.e. metric ones. Thanks!',
+             'Bring tools, e.g. a wrench, i.e. metric ones.'),
+            ('Ask Prof. Jones and Capt. Lee on Mt. Hood. They know.',
+             'Ask Prof. Jones and Capt. Lee on Mt. Hood.'),
+            ('Check Fig. 2 and Eq. 3 in Vol. 4 on Jan. 5 and Sept. 12. Done!',
+             'Check Fig. 2 and Eq. 3 in Vol. 4 on Jan. 5 and Sept. 12.'),
+            ('It takes approx. 5 min. or max. 10 min. to finish. Wait here.',
+             'It takes approx. 5 min. or max. 10 min. to finish.'),
+            ('See item No. 5 in the catalog today. It is in stock.',
+             'See item No. 5 in the catalog today.'),
+        ]
+        for text, expected in cases:
+            self.assertEqual(text[:self.cut(text)], expected)
+        plain_no = 'Honestly, I would say no. Let me check again.'
+        self.assertEqual(plain_no[:self.cut(plain_no)], 'Honestly, I would say no.')
+        ordinal = 'The runner came in 1st. Now we celebrate.'
+        self.assertEqual(ordinal[:self.cut(ordinal)], 'The runner came in 1st.')
+        third = 'The runner came in 3rd. Now we celebrate.'
+        self.assertEqual(third[:self.cut(third)], 'The runner came in 3rd.')
+        filename = 'Please inspect app.ts. Then run the tests.'
+        self.assertEqual(filename[:self.cut(filename)], 'Please inspect app.ts.')
+
+    def test_skips_single_letter_initials(self):
+        rowling = 'J. K. Rowling wrote seven books. They were popular.'
+        self.assertEqual(rowling[:self.cut(rowling, minimum=2)], 'J. K. Rowling wrote seven books.')
+        smith = 'Please ask Dr. A. Smith about the plan. He knows.'
+        self.assertEqual(smith[:self.cut(smith)], 'Please ask Dr. A. Smith about the plan.')
+
+    def test_skips_numbered_list_markers_without_breaking_sentence_numbers(self):
+        self.assertEqual(self.cut('1. First item in the list', minimum=2), 0)
+        list_line = '1. First item\n2. Second item'
+        self.assertEqual(list_line[:self.cut(list_line, minimum=2)], '1. First item\n')
+        inline_list = 'Here are the steps: 1. Build the binary. 2. Run the tests.'
+        self.assertEqual(inline_list[:self.cut(inline_list)], 'Here are the steps: 1. Build the binary.')
+        self.assertEqual(self.cut(' 2. Run the tests.', minimum=2), 0)
+        exit_code = 'The build exited with code 1. Check the logs.'
+        self.assertEqual(exit_code[:self.cut(exit_code)], 'The build exited with code 1.')
+        year = 'Everything changed in 2026. We rebuilt the stack.'
+        self.assertEqual(year[:self.cut(year)], 'Everything changed in 2026.')
+
+    def test_skips_mid_sentence_ellipses(self):
+        self.assertEqual(self.cut('I was thinking about it... maybe we should wait.'), 0)
+        self.assertEqual(self.cut('I was thinking about it... '), 0)
+        done = "I was thinking about it... Actually, let's go."
+        self.assertEqual(done[:self.cut(done)], 'I was thinking about it...')
+
+    def test_cuts_cjk_sentences_without_whitespace(self):
+        zh = '今天天气真好，我们去散步吧。明天再说。'
+        self.assertEqual(zh[:self.cut(zh, minimum=6)], '今天天气真好，我们去散步吧。')
+        multi = '你真的确定吗？！那就开始吧。'
+        self.assertEqual(multi[:self.cut(multi, minimum=4)], '你真的确定吗？！')
+        quoted = '「今天天气真好。」明天再说。'
+        self.assertEqual(quoted[:self.cut(quoted, minimum=4)], '「今天天气真好。」')
+        self.assertEqual(self.cut('今天天气真好。', minimum=4), 0)
 
     def test_cut_keeps_a_closing_quote_with_its_sentence(self):
         text = 'He said "run the build." Then it finished.'
@@ -271,6 +344,28 @@ class SentenceCutTest(unittest.TestCase):
         text = 'The build finished in forty seconds.'
         self.assertEqual(self.cut(text), 0)
 
+    def test_extract_json_string_field_incremental_and_surrogates(self):
+        ext = server.extract_json_string_field
+        self.assertIsNone(ext(''))
+        self.assertIsNone(ext('{"te'))
+        self.assertEqual(ext('{"text": "Hello'), ('Hello', False))
+        self.assertEqual(ext('{"text": "Hello\\'), ('Hello', False))
+        self.assertEqual(ext('{"text": "Hello\\n\\"world\\""}'), ('Hello\n"world"', True))
+        self.assertEqual(ext('{"text":"Caf\\u00'), ('Caf', False))
+        self.assertEqual(ext('{"text":"Caf\\u00e9'), ('Café', False))
+        self.assertEqual(ext('{"text":"Hi \\ud83d'), ('Hi ', False))
+        self.assertEqual(ext('{"text":"Hi \\ud83d\\ude00!"}'), ('Hi 😀!', True))
+        nested = '{"meta":{"text":"wrong"},"text":"right"}'
+        self.assertEqual(ext(nested), ('right', True))
+        self.assertIsNone(ext('{"text": 123}'))
+
+    def test_normalize_transcript_matches_case_punct_and_preserves_numbers(self):
+        norm = server.normalize_transcript
+        self.assertEqual(norm('What time is it?'), 'what time is it')
+        self.assertEqual(norm('  what   time, is it?! '), 'what time is it')
+        self.assertEqual(norm('Pi is 3.14.'), 'pi is 3.14')
+        self.assertEqual(norm('Pi is 314.'), 'pi is 314')
+        self.assertEqual(norm('Meet at 12:30.'), 'meet at 12:30')
 
 class TransientTest(unittest.TestCase):
     OOM = ('llm.example/v1/chat/completions stream: {"message": '
@@ -298,7 +393,6 @@ class TransientTest(unittest.TestCase):
         self.assertEqual(server.explain('something\n  odd  happened'),
                          'something odd happened')
 
-
 class NudgeTest(unittest.TestCase):
     def test_anthropic_tool_results_take_the_instruction_as_a_block(self):
         """Roles alternate in an Anthropic history, and its tool results are
@@ -316,11 +410,8 @@ class NudgeTest(unittest.TestCase):
         server.nudge(history, 'answer now')
         self.assertEqual(history[-1], {"role": "user", "content": 'answer now'})
 
-
 class SystemPromptTest(unittest.TestCase):
     def room(self, bridge, tools=(), root=''):
-        # Only the three fields system_for reads: a real Room binds asyncio
-        # locks to the loop it is built on, and there is none here.
         return SimpleNamespace(bridge=bridge, tools=list(tools), root=root)
 
     def test_an_attached_folder_is_named_with_its_tools(self):
@@ -350,10 +441,8 @@ class SystemPromptTest(unittest.TestCase):
             object(), [{"name": "list_dir"}, {"name": "tmux_read"}], '/srv/p'))
         self.assertNotIn('OTHER Claude Code sessions', said)
 
-
 if __name__ == '__main__':
     unittest.main()
-
 
 ANTHROPIC_TWO_THOUGHTS = [
     {"type": "content_block_start", "index": 0,
@@ -377,7 +466,6 @@ ANTHROPIC_TWO_THOUGHTS = [
     {"type": "content_block_stop", "index": 2},
     {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
 ]
-
 
 class AnthropicThinkingTest(HttpCase):
     """Reasoning is a third stream alongside the answer text and the tool
@@ -454,7 +542,6 @@ class AnthropicThinkingTest(HttpCase):
         out = self.backend.call('sys', [], None, 'k', 'llm.test', 'm')
         self.assertEqual(out['thinking'], 'Quietly.')
         self.assertEqual(out['text'], 'Hello.')
-
 
 class OpenAiReasoningTest(HttpCase):
     """An OpenAI-shaped reasoning model sends its thinking unasked, on a field

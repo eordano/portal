@@ -293,6 +293,5 @@ def main():
     (out / 'summary.json').write_text(json.dumps(reports, indent=2))
     return 0 if all(r['validation']['passed'] for r in reports) else 1
 
-
 if __name__ == '__main__':
     raise SystemExit(main())

@@ -19,7 +19,6 @@ import server
 
 from test_streaming import INTERLEAVED_OPENAI_CHUNKS
 
-
 class ChatCase(fakes.AgentCase):
     ENV = dict(SPEACHES_WS='')
 
@@ -28,7 +27,6 @@ class ChatCase(fakes.AgentCase):
         await ws.send(json.dumps({"t": "chat", "text": text}))
         frames = await finish_turn(ws)
         return frames
-
 
 class BrainOffTest(ChatCase):
     """Auto-answer off: a sent message is recorded and nothing runs until a
@@ -59,8 +57,6 @@ class BrainOffTest(ChatCase):
             frames = await collect_until_any(ws, TURN_DONE)
             self.assertNotIn('chat_err', kinds(frames))
             self.assertEqual(final(frames), 'Noted.')
-            # The recorded message is what got answered, and it is carried
-            # exactly once -- a generate must not re-append it.
             sent = self.fake.requests[0]['payload']['messages']
             users = [m for m in sent if m['role'] == 'user']
             self.assertEqual([m['content'] for m in users], ['what broke?'])
@@ -81,7 +77,6 @@ class BrainOffTest(ChatCase):
         async with PortalServer() as portal:
             frames = await self.ask(portal, 'b4', 'hello')
             self.assertEqual(final(frames), 'Sure.')
-
 
 class StreamingTurnTest(ChatCase):
     async def test_deltas_concatenate_to_chat_final(self):
@@ -136,6 +131,14 @@ class StreamingTurnTest(ChatCase):
         self.assertEqual(kinds(frames)[-1], 'chat_err')
         self.assertNotIn('chat_final', kinds(frames))
 
+    async def test_whitespace_only_reply_is_an_empty_message(self):
+        self.fake.push_sse(text_stream(["  ", "\n"]))
+        async with PortalServer() as portal:
+            frames = await self.ask(portal, 'c4w')
+        self.assertEqual(kinds(frames)[-1], 'chat_err')
+        self.assertNotIn('chat_final', kinds(frames))
+        self.assertTrue(frames[-1]['e'].startswith('the model returned an empty message'), frames[-1]['e'])
+
     async def test_upstream_failure_is_retried_then_surfaces_as_chat_err(self):
         for _ in range(3):
             self.fake.push_raw(json.dumps({"error": {"message": "nope"}}), status=500)
@@ -172,15 +175,11 @@ class StreamingTurnTest(ChatCase):
         self.assertEqual(len(retries), 1)
         self.assertIn('GPU memory', retries[0]['e'])
         self.assertEqual(retries[0]['attempt'], 1)
-        # The abandoned fragment is still in the transcript of the socket --
-        # it is the chat_retry that tells the client to throw it away.
         self.assertEqual(kinds(frames).index('chat_retry'),
                          kinds(frames).index('chat_delta') + 1)
         self.assertEqual(len(self.fake.requests), 2)
-        # Nothing from the failed attempt reaches the history the retry sends.
         self.assertEqual([m['role'] for m in self.fake.requests[1]['payload']['messages']],
                          ['system', 'user'])
-
 
 class NonStreamingTurnTest(ChatCase):
     async def test_stream_off_keeps_the_old_transport_and_emits_no_deltas(self):
@@ -196,7 +195,6 @@ class NonStreamingTurnTest(ChatCase):
         self.assertEqual(kinds(frames), ['chat_start', 'chat_call', 'chat_final'])
         self.assertEqual(final(frames), 'plain answer')
         self.assertNotIn('stream', self.fake.requests[0]['payload'])
-
 
 class ToolTurnTest(ChatCase):
     async def test_streamed_tool_call_runs_the_tool_and_the_turn_continues(self):
@@ -344,11 +342,9 @@ class ToolTurnTest(ChatCase):
         wrapped = ("<tool_call><function=say><parameter=text>Hi there."
                    "</parameter></function></tool_call>")
         self.assertEqual(server.unwrap_say(wrapped), 'Hi there.')
-        # A stream cut mid-wrapper loses the closing tags first.
         self.assertEqual(server.unwrap_say(
             "<tool_call>\n<function=say>\n<parameter=text>\nHalf a reply"),
             'Half a reply')
-        # A reply that merely mentions the syntax is not a wrapper.
         for text in ('the syntax is <tool_call><function=say>...',
                      '<tool_call><function=say><parameter=text>x'
                      '</parameter></function></tool_call> trailing words',
@@ -466,9 +462,6 @@ class ExecBridgeTest(ChatCase):
                      'tmux_wait', 'tmux_send', 'claude_list', 'claude_ask',
                      'agent_run'):
             self.assertIn(name, offered)
-        # An exec-only bridge must not force the opening step: with no file
-        # tools, "required" would compel an arbitrary ask-gated command that
-        # blocks a minute waiting for the human to deny it.
         self.assertEqual(self.fake.requests[0]['payload']['tool_choice'],
                          'auto')
 
@@ -563,7 +556,6 @@ class ExecBridgeTest(ChatCase):
         self.assertGreater(server.EXEC_TOOL_TIMEOUT, 60)
         self.assertGreater(server.ASK_TOOL_TIMEOUT, 60)
 
-
 class ConfigKeyTest(ChatCase):
     async def test_unapproved_host_is_rejected_before_it_changes_config(self):
         async with PortalServer() as portal:
@@ -606,12 +598,8 @@ class ConfigKeyTest(ChatCase):
             [r['headers'].get('Authorization') for r in self.fake.requests],
             ['Bearer sk-custom', 'Bearer sk-server-secret'])
 
-
 class RoomPromptTest(ChatCase):
     async def test_prompt_and_switched_on_skills_ride_every_turn_in_the_room(self):
-        # The prompt frame is room state like the voice tune: a second socket
-        # in the same room, and so a voice turn, runs under it; the ack goes
-        # to every client and carries sizes and names, never the text.
         self.fake.push_sse(text_stream(['ok']))
         async with PortalServer() as portal:
             setter = await open_chat(portal, 'p1')
@@ -659,9 +647,6 @@ class RoomPromptTest(ChatCase):
         self.assertEqual((room.prompt, room.skills), ('', []))
 
     async def test_a_json_infinity_budget_means_the_default_not_a_dead_socket(self):
-        # Python's json parser reads 1e999 as infinity, and int(inf) raises
-        # OverflowError: unguarded, that killed the handler after the prompt
-        # had already applied. It is a bad number like any other.
         async with PortalServer() as portal:
             ws = await open_chat(portal, 'p3')
             await ws.send('{"t": "prompt", "text": "hi", "compact_tokens": 1e999}')
@@ -670,19 +655,14 @@ class RoomPromptTest(ChatCase):
         self.assertEqual(ack, {"t": "prompt_ok", "chars": 2, "skills": [],
                                "compact": server.COMPACT_TOKENS, "code": False, "web": False})
 
-
 def completion(text):
     """A non-streaming chat completion, which is how the summary call is
     made: one plain POST, no SSE."""
     return {"choices": [{"message": {"role": "assistant", "content": text},
                          "finish_reason": "stop"}]}
 
-
 class AutoCompactTest(ChatCase):
     def seed(self, name, turns):
-        # Short questions, long answers: what folds is the replies, and the
-        # budgets below sit above the prompt's own overhead (~350 tokens
-        # estimated) so a compaction can actually bring the room under it.
         room = server.get_room(name)
         for i in range(turns):
             room.history.append({"role": "user", "content": f"question {i}"})
@@ -690,10 +670,6 @@ class AutoCompactTest(ChatCase):
         return room
 
     async def test_a_long_history_is_summarised_before_the_turn_runs(self):
-        # The room's budget is crossed, so the first upstream call is the
-        # summary under the room's compression prompt over a text transcript
-        # of the old messages, and the turn itself then runs on the compacted
-        # history. Every client gets the redraw and the size line first.
         room = self.seed('ac1', 8)
         self.fake.push_json(completion('They talked about eight things.'))
         self.fake.push_sse(text_stream(['Nine.']))
@@ -739,8 +715,6 @@ class AutoCompactTest(ChatCase):
             frames = await collect_until_any(ws, TURN_DONE)
             self.assertEqual(kinds(frames)[0], 'chat_start')
             self.assertEqual(len(room.history), 18)
-            # Over budget but the summary call answers empty: the turn still
-            # runs, on the long history.
             room.compact_tokens = 800
             self.fake.push_json(completion(''))
             self.fake.push_sse(text_stream(['Still fine.']))
@@ -823,8 +797,6 @@ class AutoCompactTest(ChatCase):
             await collect_until_any(ws, TURN_DONE)
             await ws.send(json.dumps({"t": "chat", "text": "question 9"}))
             second = await collect_until_any(ws, TURN_DONE)
-            # Now the prompt and tools alone outgrow the budget: no more
-            # summary calls, the turn just runs.
             room.compact_tokens = 1
             await ws.send(json.dumps({"t": "chat", "text": "question 10"}))
             third = await finish_turn(ws)
@@ -843,9 +815,6 @@ class AutoCompactTest(ChatCase):
                          'only a compaction-stamped entry is editable')
 
     def test_the_transcript_keeps_pasted_file_bodies(self):
-        # The replay collapses a pasted file to its "(1 file: ...)" label,
-        # but the summary is written over this transcript and the fold's
-        # download serves it: the contents must be there, not the label.
         history = [
             {"role": "user",
              "content": "deploy this\n\n[file config.yaml]\nport: 8080\nname: portal"},
@@ -859,11 +828,8 @@ class AutoCompactTest(ChatCase):
                          "deploy this (1 file: config.yaml)",
                          'the replay still shows the label, never the body')
 
-
 class TokenCountTest(unittest.TestCase):
     def test_counts_come_from_the_cli_one_process_for_every_text(self):
-        # A stand-in for tokencount that counts words, in the CLI's own
-        # output shape: one "count path" line per file.
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, 'tokencount')
             with open(fake, 'w') as f:
@@ -881,10 +847,6 @@ class TokenCountTest(unittest.TestCase):
             self.assertEqual(server.count_tokens(['12345678']), ([2], None))
 
     def test_a_nul_byte_neither_costs_the_count_nor_the_batch(self):
-        # The CLI skips a file with a NUL in it as binary; unstripped, one
-        # tool result that read a binary made the whole batch KeyError into
-        # the estimate. NULs are stripped before writing, and a path the CLI
-        # still skips falls back to its own estimate, not the batch's.
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, 'tokencount')
             with open(fake, 'w') as f:
@@ -905,10 +867,8 @@ class TokenCountTest(unittest.TestCase):
                          'the skipped first text is its own estimate, the '
                          'answered second keeps its CLI count')
 
-
 PNG_1PX = ('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ'
            'AAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')
-
 
 class ContextRingTest(ChatCase):
     def test_retained_reasoning_counts_toward_the_context_budget(self):
@@ -924,8 +884,6 @@ class ContextRingTest(ChatCase):
 
     async def test_every_turn_ends_with_the_context_split_and_a_join_gets_one(self):
         self.fake.push_sse(text_stream(['Twelve words.']))
-        # The dev shell carries tokencount; the estimate is what this test
-        # pins, so the CLI is switched off for it.
         with mock.patch.object(server, 'TOKENCOUNT', ''):
             async with PortalServer() as portal:
                 ws = await open_chat(portal, 'cx1')
@@ -935,8 +893,6 @@ class ContextRingTest(ChatCase):
                 joined = await recv_json(other)
                 await ws.close()
                 await other.close()
-        # The split rides the frame that ends the turn, so the ring settles
-        # on the same frame the answer does.
         ctx = frames[-1]['context']
         self.assertEqual(frames[-1]['t'], 'chat_final')
         self.assertGreater(ctx['chars']['system'], 0)
@@ -950,7 +906,6 @@ class ContextRingTest(ChatCase):
         self.assertIsNone(ctx['usage'], 'the fake stream reports no usage')
         self.assertEqual(ctx['total'], sum(ctx['tokens'].values()))
         self.assertEqual(ctx['chars_total'], sum(ctx['chars'].values()))
-        # A join learns the fill from its replay, not from an extra frame.
         self.assertEqual(joined['t'], 'history')
         self.assertEqual(joined['context']['chars'], ctx['chars'])
         self.assertEqual(joined['context']['messages'], 2)
@@ -971,8 +926,6 @@ class ContextRingTest(ChatCase):
         mid = [f for f in frames if f.get('t') == 'context']
         self.assertEqual(len(mid), 1, 'one refresh per tool round')
         ctx = mid[0]['context']
-        # Both results are in history by the time the frame goes out, and
-        # the frame follows the tool_result frames it accounts for.
         self.assertEqual(ctx['chars']['tool_results'],
                          len('\n'.join(['file contents'] * 2)))
         self.assertEqual(ctx['messages'], 4)
@@ -999,13 +952,8 @@ class ContextRingTest(ChatCase):
         self.assertIsNone(server.usage_of(None))
         self.assertIsNone(server.usage_of({"prompt_tokens": "many"}))
 
-
 class PicturePreviewTest(ChatCase):
     async def test_pictures_reach_other_clients_and_the_replay_while_in_context(self):
-        # answer:false records the message and tells the other client, which
-        # gets the pictures to draw. A join replays them for every pictured
-        # message the model still sees, and an image-only message keeps a
-        # bubble to hang them on.
         async with PortalServer() as portal:
             ws = await open_chat(portal, 'pv1')
             other = await open_chat(portal, 'pv1')
@@ -1023,8 +971,6 @@ class PicturePreviewTest(ChatCase):
         self.assertEqual(theirs['t'], 'chat_user')
         self.assertEqual(theirs['images'], [PNG_1PX])
         self.assertEqual(replay['t'], 'history')
-        # An unanswered second message folds into the first (one user
-        # entry, roles must alternate), so its pictures join that bubble.
         self.assertEqual(replay['items'], [
             {"role": "user", "text": "what is this?", "images": [PNG_1PX] * 3}])
 
@@ -1044,7 +990,6 @@ class PicturePreviewTest(ChatCase):
         self.assertEqual(items[-1], {"role": "user", "text": "(2 captures)",
                                      "images": ["data:image/png;base64,AAAA"] * 2},
                          'an image-only message keeps a bubble to hang them on')
-
 
 class HistoryReplayTest(ChatCase):
     async def turn(self, ws, text, reply):
@@ -1070,11 +1015,6 @@ class HistoryReplayTest(ChatCase):
             {"role": "assistant", "text": "Second answer."}])
 
     async def test_tool_results_stay_out_of_the_replay(self):
-        # Both backends' shapes at once: Anthropic content lists (image,
-        # tool_use, tool_result blocks) and an OpenAI role-"tool" message.
-        # The call itself replays as a tool item with its result's size,
-        # the way the live fold showed it; the body never leaves the server.
-        # A picture the model still sees replays with its bubble.
         room = server.get_room('h2')
         room.history.extend([
             {"role": "user", "content": [
@@ -1108,11 +1048,6 @@ class HistoryReplayTest(ChatCase):
         self.assertEqual(frame['context']['images'], 1)
 
     async def test_spoken_lines_and_failed_calls_replay_as_the_live_view_showed_them(self):
-        # A voice turn answers through the say tool, so its words live in
-        # tool_use blocks; a join replays each as an assistant bubble, and a
-        # failed call as a tool item carrying the error the live fold showed.
-        # end_turn is plumbing and leaves no trace. OpenAI tool_calls carry
-        # their arguments as JSON text and replay parsed.
         room = server.get_room('h2b')
         room.history.extend([
             {"role": "user", "content": "hi there"},
@@ -1181,8 +1116,6 @@ class HistoryReplayTest(ChatCase):
             {"role": "assistant", "text": "Hi there."}])
 
     async def test_a_packed_file_replays_as_its_label_not_its_contents(self):
-        # The client's wire shape for an attached file: typed text, a blank
-        # line, then the "[file NAME]" header and the file body.
         room = server.get_room('h6')
         room.history.extend([
             {"role": "user", "content": "deploy this\n\n"
@@ -1215,8 +1148,6 @@ class HistoryReplayTest(ChatCase):
         self.assertNotIn('beta', json.dumps(frame))
 
     async def test_an_inline_file_mention_is_not_taken_for_a_block(self):
-        # A block header owns its whole line; a "[file x]" spoken
-        # mid-sentence is conversation and replays untouched.
         room = server.get_room('h8')
         room.history.append(
             {"role": "user", "content":
@@ -1229,7 +1160,6 @@ class HistoryReplayTest(ChatCase):
         self.assertEqual(frame['items'], [
             {"role": "user",
              "text": "please rename [file x] to [file y] in the docs"}])
-
 
 class RewindTest(ChatCase):
     async def turn(self, ws, text, reply):
@@ -1308,10 +1238,6 @@ class RewindTest(ChatCase):
         self.assertNotIn('Second answer.', flat)
 
     async def test_rewind_never_strands_a_tool_use(self):
-        # Both backends' shapes: an Anthropic tool_use content block and an
-        # OpenAI tool_calls key. Rewinding to an assistant bubble whose entry
-        # ends on a call keeps the results that answer it -- the round stays
-        # whole -- and only a call with no result to keep walks back.
         room = server.get_room('rw4')
         room.history.extend([
             {"role": "user", "content": "q"},
@@ -1351,9 +1277,6 @@ class RewindTest(ChatCase):
              "ok": True, "bytes": 4}])
 
     async def test_rewind_to_a_call_whose_result_is_gone_walks_back(self):
-        # A turn that died between the call and its result leaves a dangling
-        # tool_calls entry with nothing answering it; rewinding to that
-        # bubble cannot keep the call, so the cut walks back past it.
         room = server.get_room('rw4c')
         room.history.extend([
             {"role": "user", "content": "q"},
@@ -1374,9 +1297,6 @@ class RewindTest(ChatCase):
         self.assertEqual(frame['items'], [{"role": "user", "text": "q"}])
 
     async def test_rewind_counts_spoken_bubbles_the_way_the_log_does(self):
-        # The client numbers every user and assistant bubble it shows, say
-        # lines included, so the server has to count the same way: `at` 2
-        # is the second spoken line, not the entry after it.
         room = server.get_room('rw4b')
         room.history.extend([
             {"role": "user", "content": "q"},
@@ -1400,10 +1320,6 @@ class RewindTest(ChatCase):
             frame = await recv_json(ws)
             await ws.close()
         self.assertIs(frame['reset'], True)
-        # The entry holding "Two." ends on its say call, but the result
-        # answering it is right there in the history: it is kept with the
-        # entry, so rewinding to "Two." keeps "Two." instead of walking
-        # back past the whole entry.
         self.assertEqual(len(server.ROOMS['rw4b'].history), 5)
         self.assertEqual(frame['items'], [
             {"role": "user", "text": "q"},
@@ -1439,7 +1355,6 @@ class RewindTest(ChatCase):
         self.assertIn('still running', err['e'])
         self.assertEqual(len(server.ROOMS['rw6'].history), 2,
                          'the rewind is refused, not queued')
-
 
 class ModelsRequestTest(ChatCase):
     async def test_a_draft_naming_the_default_host_reuses_the_server_key(self):
@@ -1507,14 +1422,11 @@ class ModelsRequestTest(ChatCase):
                          'only the newest listing may answer; the superseded '
                          'one must be dropped, not queued behind it')
 
-
 if __name__ == '__main__':
     unittest.main()
 
-
 def thoughts(frames):
     return ''.join(f['text'] for f in frames if f.get('t') == 'think_delta')
-
 
 class ThinkingTurnTest(ChatCase):
     """The reasoning lane end to end: its own frame type, in generation order
@@ -1564,7 +1476,6 @@ class ThinkingTurnTest(ChatCase):
         self.assertTrue(thought)
         self.assertTrue(all(isinstance(f.get('id'), str) for f in thought))
 
-
 class ThinkConfigTest(ChatCase):
     """The client toggles the intent; the server owns the spelling."""
 
@@ -1592,7 +1503,6 @@ class ThinkConfigTest(ChatCase):
                                        "model": "m", "key": "", "think": True})
         self.assertIs(status['think'], True)
 
-
 WARMING_503 = json.dumps({
     "error": {"message": "speaches-plus is loading models; this route is not "
                          "ready yet. Poll /health/ready for the per-subsystem "
@@ -1607,7 +1517,6 @@ VHOST_WARMING_503 = json.dumps({
               "type": "service_unavailable", "code": "upstream_warming"},
     "status": "starting",
 })
-
 
 class WarmingTest(ChatCase):
     """A model server that is up but still loading is not a failed call. It
@@ -1690,9 +1599,7 @@ class WarmingTest(ChatCase):
         self.assertTrue(server.warming(WARMING_503))
         self.assertFalse(server.warming('503 service unavailable'))
 
-
 THOUGHT = {"type": "thinking", "thinking": "let me see", "signature": "sig"}
-
 
 def thinking_turn(text, tool=False):
     content = [dict(THOUGHT)]
@@ -1702,7 +1609,6 @@ def thinking_turn(text, tool=False):
     else:
         content.append({"type": "text", "text": text})
     return {"role": "assistant", "content": content, "thought": "let me see"}
-
 
 class OldThinkingTest(unittest.TestCase):
     """Thinking blocks of finished turns stay in the stored history for the
@@ -1748,7 +1654,6 @@ class OldThinkingTest(unittest.TestCase):
         self.assertEqual(items[2], {"role": "tool", "name": "read_file",
                                     "input": {"path": "a"}, "ok": True, "bytes": 1})
 
-
 def calls_stream(calls):
     """One OpenAI reply carrying several tool calls: (id, name, args)."""
     return ([openai_chunk({"role": "assistant", "content": ""})]
@@ -1757,7 +1662,6 @@ def calls_stream(calls):
                  "function": {"name": name, "arguments": json.dumps(args)}}]})
                for i, (cid, name, args) in enumerate(calls)]
             + [openai_chunk({}, finish_reason="tool_calls")])
-
 
 class ToolArgumentTest(ChatCase):
     """Arguments are checked against the offered schema before any tool
@@ -1863,7 +1767,6 @@ class ToolArgumentTest(ChatCase):
         self.assertEqual([m['role'] for m in reqs[2]['payload']['messages']],
                          ['system', 'user', 'assistant', 'tool'])
 
-
 class McpForwardTest(ChatCase):
     async def test_forwarded_mcp_tools_are_accepted_and_exec_class(self):
         tools = [{"name": "mcp_unity_screenshot", "description": "[unity] shot",
@@ -1879,7 +1782,6 @@ class McpForwardTest(ChatCase):
                          'an mcp_ tool rides through, an unknown name is dropped')
         self.assertTrue(server.exec_class('mcp_unity_screenshot'))
         self.assertFalse(server.exec_class('read_file'))
-
 
 class MultiClientTest(ChatCase):
     """Several browser sessions in one room: every tab sees every turn,
@@ -1920,8 +1822,6 @@ class MultiClientTest(ChatCase):
         self.assertEqual(len(history), 1, 'the joiner gets the record first')
         items = history[0]['items']
         self.assertEqual(items[0], {'role': 'user', 'text': 'count'})
-        # The replay is built before the socket joins the room, so a fast
-        # turn may already be in it; a slower one arrives live afterwards.
         if len(items) > 1:
             self.assertEqual(items[1]['text'], 'one two three.')
         else:
@@ -1992,7 +1892,6 @@ class MultiClientTest(ChatCase):
         self.assertIn('bridge replaced', res['text'])
         self.assertEqual(final(frames), "Moving on.")
 
-
 class MessageUsageTest(ChatCase):
     async def test_usage_reaches_live_message_and_replay_but_not_model_history(self):
         usage = {"prompt_tokens": 120, "completion_tokens": 7,
@@ -2003,7 +1902,6 @@ class MessageUsageTest(ChatCase):
             history = server.ROOMS['usage-message'].history
             call = next(f for f in frames if f['t'] == 'chat_call')
             expected = {"in": 120, "out": 7, "cached": 40}
-            # The call's wall time rides with its counts, for the tok/s figure.
             secs = call['usage'].pop('secs')
             self.assertIsInstance(secs, float)
             self.assertGreaterEqual(secs, 0)

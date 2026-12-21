@@ -30,7 +30,6 @@ SPEACHES_MODELS = {
     ],
 }
 
-
 async def http_get(port, path):
     reader, writer = await asyncio.open_connection('127.0.0.1', port)
     writer.write(('GET %s HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n'
@@ -46,16 +45,13 @@ async def http_get(port, path):
     status = int(head.split(b' ', 2)[1])
     return status, body
 
-
 def tool_deltas(frames, name):
     return [f['args'] for f in frames
             if f.get('t') == 'tool_delta' and f.get('name') == name]
 
-
 def tool_results(frames):
     return [(f['name'], f['ok'], f['preview'], f['bytes'])
             for f in frames if f.get('t') == 'tool_result']
-
 
 class VoicesTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -131,7 +127,6 @@ class VoicesTest(unittest.IsolatedAsyncioTestCase):
                          ["a", "b"])
         self.assertEqual(server.parse_voices({"data": "nope"}), [])
         self.assertEqual(server.parse_voices("nope"), [])
-
 
 class ModelsQueryTest(ChatCase):
     async def test_models_are_answered_on_the_asking_socket(self):
@@ -221,7 +216,6 @@ class ModelsQueryTest(ChatCase):
         self.assertEqual(reply['models'], [])
         self.assertIn('500', reply['e'])
 
-
 class ToolDeltaTest(ChatCase):
     async def test_streamed_tool_args_broadcast_as_growing_tool_deltas(self):
         self.fake.push_sse(INTERLEAVED_OPENAI_CHUNKS)
@@ -246,7 +240,6 @@ class ToolDeltaTest(ChatCase):
             for shorter, longer in zip(args, args[1:]):
                 self.assertTrue(longer.startswith(shorter))
             self.assertEqual(args[-1], full)
-        # Every in-flight frame lands before the completed-call marker.
         self.assertLess(max(i for i, f in enumerate(frames)
                             if f.get('t') == 'tool_delta'),
                         min(i for i, f in enumerate(frames)
@@ -320,8 +313,6 @@ class ToolDeltaTest(ChatCase):
             self.assertTrue(ok)
             self.assertEqual(nbytes, 400)
             self.assertEqual(preview, 'x' * 160)
-        # The full text rides the same frame for the click-open detail,
-        # whole when it fits the bound.
         for f in frames:
             if f.get('t') == 'tool_result':
                 self.assertEqual(f['text'], 'x' * 400)
@@ -342,8 +333,6 @@ class ToolDeltaTest(ChatCase):
         self.assertEqual(len(texts), 2)
         for text in texts:
             self.assertEqual(text, 'y' * 300)
-        # bytes still counts the whole result, so the client can say
-        # "… of 400 bytes" under the truncated text.
         for name, ok, preview, nbytes in tool_results(frames):
             self.assertEqual(nbytes, 400)
 
@@ -368,7 +357,6 @@ class ToolDeltaTest(ChatCase):
             ('toolu_9', 'grep', '{"pattern": "foo"}', False),
             ('toolu_9', 'grep', '{"pattern": "foo"}', True),
         ])
-
 
 class BadArgsTest(ChatCase):
     BROKEN = '{"path": broken'
@@ -404,8 +392,6 @@ class BadArgsTest(ChatCase):
         name, ok, preview, nbytes = results[0]
         self.assertEqual((name, ok), ('read_file', False))
         self.assertIn('not valid JSON', preview)
-        # The model is told the same thing, as an error result, and the loop
-        # continues so it can correct itself.
         second = self.fake.requests[1]['payload']['messages']
         self.assertEqual(second[-1]['role'], 'tool')
         self.assertEqual(second[-1]['tool_call_id'], 'call_bad')
@@ -433,7 +419,6 @@ class BadArgsTest(ChatCase):
                       tu['error'])
         self.assertIn(self.BROKEN, tu['error'])
 
-
 class MetaResultsTest(MetaCase):
     async def test_say_and_end_turn_resolve_visibly(self):
         self.fake.push_sse(tool_stream([("c1", "say", {"text": "Hello there."})]))
@@ -444,7 +429,6 @@ class MetaResultsTest(MetaCase):
         self.assertEqual(tool_results(frames),
                          [('say', True, 'Hello there.', 12),
                           ('end_turn', True, 'ended', 5)])
-
 
 if __name__ == '__main__':
     unittest.main()

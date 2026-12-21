@@ -1,10 +1,3 @@
-// The web half of the wire-vocabulary gate: the shipped web clients may
-// only read frame types wire/frames.json declares, and every declared
-// frame none of them reads must be marked web:ignored there. See the
-// "wire/frames.json" section of docs/modules/services/portal.org.
-//
-//   node --test projects/portal/tests-node/frames.test.mjs
-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -16,11 +9,6 @@ const outbound = JSON.parse(
   readFileSync(join(here, '..', 'wire', 'frames.json'), 'utf8'),
 ).outbound;
 
-// Every frame-reading client under static/. The socket message local is
-// m or msg in all of them; connect.mjs also has an ev.t branch, but that
-// is a local engine event, not a wire frame, so the receiver list is
-// deliberately narrow. Both === chains and !== early-return guards
-// (index.html's and connect.mjs's tool_call bridges) count as reads.
 const WEB_CLIENTS = [
   'index.html', 'dictate.html', 'voice-agent.html', 'talk.html',
   'ocr-read.html', 'connect.mjs',

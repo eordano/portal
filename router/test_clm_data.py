@@ -9,12 +9,10 @@ from pathlib import Path
 from clm_data import clm_question, convert_rows
 from systemone_eval import score_row, summarize
 
-
 ROW = {"state": "Latest user message: what time is it?", "questions": {"tool": {
     "type": "choice", "instructions": "Which tool?", "criteria": {
         "no_tool": "No tool: answer directly", "now": "Get the local time"},
     "label": "now"}}}
-
 
 class CLMDataTest(unittest.TestCase):
     def test_converter_canonicalizes_no_call_and_embeds_tool_names(self):
@@ -49,7 +47,6 @@ class CLMDataTest(unittest.TestCase):
             "none": 0.1, "now": 0.9}}}})
         self.assertEqual(scored["pick"], "now")
         self.assertAlmostEqual(summarize([scored])["acc"], 1.0)
-
 
 if __name__ == "__main__":
     unittest.main()

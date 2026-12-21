@@ -26,7 +26,6 @@ OFFERED = [{"name": "say", "description": "Speak."},
            {"name": "now", "description": "The server's local date. More text."},
            {"name": "set_reminder", "description": "Schedule a reminder that is shown."}]
 
-
 class RouterRequestTest(unittest.TestCase):
     def test_state_carries_earlier_turns_and_the_latest_message(self):
         self.assertEqual(server.router_state(HISTORY),
@@ -49,7 +48,6 @@ class RouterRequestTest(unittest.TestCase):
 
     def test_no_capability_tools_means_no_request(self):
         self.assertIsNone(server.router_request(HISTORY, OFFERED[:2]))
-
 
 class RouterShadowTest(TrajectoryCase):
     def answer(self, choice):
@@ -103,7 +101,6 @@ class RouterShadowTest(TrajectoryCase):
         await self.meta_turn('rt3')
         self.assertFalse(any(c.args[1] == '/v1/systemone'
                              for c in sent.call_args_list))
-
 
 class RouterActiveTest(TrajectoryCase):
     def router(self, choice):
@@ -206,7 +203,6 @@ class RouterActiveTest(TrajectoryCase):
 
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(self.fake.requests[0]['payload']['tool_choice'], 'auto')
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -18,10 +18,13 @@ import http.client
 import ipaddress
 import json
 import os
+import queue
+import select
 import tempfile
 import subprocess
 import shutil
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -42,7 +45,7 @@ from pathlib import Path
 import websockets
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve
-from urllib.parse import urlparse, parse_qs, quote, urljoin
+from urllib.parse import urlparse, parse_qs, quote, unquote, urlencode, urljoin, urlunparse
 
 import trajectory
 
@@ -53,22 +56,8 @@ UPSTREAM_HOSTS = [h.strip() for h in os.environ.get(
 STATIC_DIR = Path(os.environ.get('PORTAL_STATIC_DIR',
                                  str(Path(__file__).parent / 'static')))
 
-# A tab that outlives a deploy runs old client code against new frames --
-# replayed thinking and tool items drawn as assistant bubbles, a rewind index
-# counting bubbles the server no longer sends. The id changes when the server
-# does: it rides the defaults script the page loaded under and the first frame
-# of every connect, and a client that sees the two disagree reloads itself.
 PAGE_ID = os.urandom(8).hex()
 
-# A browser attaches Origin to every WebSocket handshake it opens, and the
-# same-origin policy does NOT apply to WebSockets: without this check any page
-# the reader visits can open a socket to a portal their browser can reach and
-# drive whatever a room offers -- the tools lane on the bridge's own default
-# room name, or the admin lane, which a page on the reader's machine reaches
-# as a genuine loopback peer. An Origin naming this server's own Host is the
-# app itself; anything else must be named here. A handshake with no Origin at
-# all is not a browser (connect.mjs, portal_mcp.py, tui.py) and is left alone:
-# nothing it could do is stopped by a header only browsers are obliged to send.
 ALLOWED_ORIGINS = frozenset(
     o.strip().lower().rstrip('/') for o in os.environ.get(
         'PORTAL_ALLOWED_ORIGINS', '').split(',') if o.strip())
@@ -149,22 +138,18 @@ META_STEPS = int(os.environ.get('PORTAL_META_STEPS', '50'))
 TOOL_HISTORY_BYTES = int(os.environ.get('PORTAL_TOOL_HISTORY_BYTES', '200000'))
 AGENT_RETRIES = int(os.environ.get('PORTAL_AGENT_RETRIES', '2'))
 AGENT_RETRY_DELAY = float(os.environ.get('PORTAL_AGENT_RETRY_DELAY', '0.8'))
-# How long a turn will sit through an upstream that is still loading, and how
-# often it re-asks while it does. Sized for a large checkpoint coming off
-# disk, not for a failure: nothing is retried here, the server simply has not
-# opened yet.
 AGENT_WARMUP_WAIT = float(os.environ.get('PORTAL_AGENT_WARMUP_WAIT', '180'))
 AGENT_WARMUP_POLL = float(os.environ.get('PORTAL_AGENT_WARMUP_POLL', '5'))
 AGENT_STREAM = os.environ.get('PORTAL_AGENT_STREAM', '1') != '0'
-# Whether a turn asks the model to think before it answers. The client
-# toggles the intent; the spelling on the wire is the server's, because it
-# differs by backend and by model generation. A budget here selects the
-# pre-4.6 Anthropic form, which current models reject; left at 0 the request
-# asks for adaptive thinking instead.
 AGENT_THINK = os.environ.get('PORTAL_AGENT_THINKING', 'off').lower() == 'on'
 AGENT_THINK_BUDGET = int(os.environ.get('PORTAL_AGENT_THINK_BUDGET', '0'))
 SPEACHES_URL = os.environ.get('PORTAL_SPEACHES_URL', '')
-STT_MODEL = os.environ.get('PORTAL_STT_MODEL', 'deepdml/faster-whisper-large-v3-turbo-ct2')
+STT_MODEL = os.environ.get('PORTAL_STT_MODEL', 'voxtral')
+DEFAULT_TTS_VOICE = os.environ.get('PORTAL_TTS_VOICE', '').strip()
+try:
+    DEFAULT_TTS_RATE = max(0.5, min(2.0, float(os.environ.get('PORTAL_TTS_RATE', '1.0'))))
+except ValueError:
+    DEFAULT_TTS_RATE = 1.0
 AGENT_SSL_CTX = SSL_CTX
 
 def to_ws_origin(url):
@@ -199,50 +184,28 @@ def to_http_target(url):
     return (scheme != 'http', host) if host else None
 
 SPEACHES_WS = to_ws_origin(os.environ.get('PORTAL_SPEACHES_WS') or SPEACHES_URL)
+SPEACHES_FALLBACK_WS = to_ws_origin(os.environ.get('PORTAL_SPEACHES_FALLBACK_WS', ''))
 SPEAK_TIMEOUT = float(os.environ.get('PORTAL_SPEAK_TIMEOUT', '120'))
-SPEAK_MIN_CHARS = int(os.environ.get('PORTAL_SPEAK_MIN_CHARS', '40'))
-# The opening chunk is what decides how long the reader waits for the reply to
-# start speaking, so it is cut as short as a sentence allows.
+SPEAK_MIN_CHARS = int(os.environ.get('PORTAL_SPEAK_MIN_CHARS', '100'))
 SPEAK_FIRST_CHARS = int(os.environ.get('PORTAL_SPEAK_FIRST_CHARS', '12'))
+EARLY_SAY = os.environ.get('PORTAL_EARLY_SAY', '0') == '1'
+SPECULATIVE_ON = os.environ.get('PORTAL_SPECULATIVE', '0') == '1'
 
 IMAGE_MEDIA_TYPES = {'image/jpeg', 'image/png', 'image/webp', 'image/gif'}
 MAX_IMAGE_BYTES = int(os.environ.get('PORTAL_MAX_IMAGE_BYTES', str(4 * 1024 * 1024)))
 MAX_IMAGES_PER_TURN = int(os.environ.get('PORTAL_MAX_IMAGES', '12'))
-# 'image' sends the capture as a native image part; 'ocr' sends only the text
-# read out of it. Which one is right is a property of the upstream, not of the
-# picture: llm.example.org answers image parts through its own OCR bridge (its
-# chat engine gates native vision on ModelFamily::Gemma4E4b), so there 'ocr'
-# costs a fraction of the tokens for the same answer, while api.anthropic.com
-# genuinely sees the image and 'ocr' would throw the picture away.
 CAPTURE_MODES = ('image', 'ocr')
 CAPTURE_MODE_DEFAULT = os.environ.get('PORTAL_CAPTURE_MODE', 'image')
 OCR_BACKEND = os.environ.get('PORTAL_OCR_BACKEND', '')
-# The /ocr-read lane uploads whole document pages, not chat thumbnails, so it
-# gets its own ceiling; pages arrive as chunked binary ws frames well under
-# the 8 MB frame cap.
 OCR_STREAM_MAX_BYTES = int(os.environ.get('PORTAL_OCR_STREAM_MAX_BYTES', str(64 * 1024 * 1024)))
 OCR_OVERSIZE = f'image exceeds {OCR_STREAM_MAX_BYTES} bytes (PORTAL_OCR_STREAM_MAX_BYTES)'
 OCR_STREAM_BACKENDS = ('tesseract', 'deepseek', 'dots', 'got')
 OCR_STREAM_MODES = ('plain', 'markdown', 'layout', 'layout-only')
-# How many natively-sent captures stay re-readable by the ocr meta tool.
-# RAM only, never the trajectory store: a picture is transient context, not
-# part of the recorded conversation.
 RECENT_IMAGES_MAX = 4
 
-# Unset PORTAL_DATA_DIR means no store: the trajectory tools are not offered
-# and nothing is ever written to disk.
 DATA_DIR = os.environ.get('PORTAL_DATA_DIR', '')
 TRAJECTORY = trajectory.Store(DATA_DIR) if DATA_DIR else None
 
-# Patches: the portal changing itself. A patch is one JSON file under
-# DATA_DIR/patches carrying whole replacement copies of source files, each
-# with the hash of the store file it was written against, and/or a piece of
-# client JavaScript the page runs. Static overrides are served live; module
-# overrides take a relaunch (relaunch_if_patched); client code is applied
-# and undone in the page without a reload. Editing is gated on
-# PORTAL_CODE_TOKEN because the page is reachable through a public vhost and
-# a patched server.py is the whole machine's worth of trust. The model may
-# read the code and propose patches, never enable one.
 CODE_TOKEN = os.environ.get('PORTAL_CODE_TOKEN', '')
 PRISTINE_DIR = Path(os.environ.get('PORTAL_PRISTINE_DIR')
                     or os.path.dirname(os.path.abspath(__file__)))
@@ -464,7 +427,6 @@ class CodeScripts(HTMLParser):
             self.scripts.append(''.join(self.parts))
             self.parts = None
 
-
 def check_proposed_code(rel, text):
     """Parse, never execute, generated Python and JavaScript before saving."""
     if rel.endswith('.py'):
@@ -498,7 +460,6 @@ def check_proposed_code(rel, text):
                              ' Preserve newlines and indentation; line comments swallow '
                              'code on the same line. Replace only the lines that need changing.')
 
-
 def patch_put(msg, by):
     """Create or update one patch from a patch_put frame or a propose call.
     files maps a path to its whole new text (None drops it); edits apply
@@ -511,8 +472,6 @@ def patch_put(msg, by):
     aimed at it apply to what was just set. The model's proposals are
     always left switched off: a change to a live patch is a new thing to
     review."""
-    # The model-facing shape is one flat, anchored edit. Keep the batch
-    # and exact-string API for existing clients, using the same validator.
     if 'path' in msg:
         if any(k in msg for k in ('line_edits', 'edits', 'files', 'client')):
             raise ValueError('use a flat edit or the batch API, not both')
@@ -637,7 +596,6 @@ def remember_code_lines(snapshots, rel, text, anchors):
         snapshots[rel] = {'revision': revision, 'anchors': {}}
     snapshots[rel]['anchors'].update(anchors)
 
-
 def prepare_code_proposal(inp, snapshots, name):
     """Fill bookkeeping for flat model edits without guessing unseen lines.
     Explicit revision/hashline batches still use patch_put's public API."""
@@ -662,7 +620,6 @@ def prepare_code_proposal(inp, snapshots, name):
     msg.setdefault('name', name)
     msg.setdefault('title', f'Update {rel}')
     return msg
-
 
 def code_read(rel, start=None, lines=None, end=None, snapshots=None):
     """One editable file as currently served, or with no path the listing.
@@ -753,7 +710,6 @@ def code_definitions(rel, text):
         found.append((next(v for v in match.groups()[1:] if v), i + 1, end))
     return found
 
-
 def code_outline(rel):
     """A compact navigation map for the monolithic browser file.
     Names/ranges are discovered from the served source, not task-specific
@@ -766,7 +722,6 @@ def code_outline(rel):
     entries = [f'{name} {start}-{end}' for name, start, end in definitions]
     return (f'Function index for {rel} (navigation only; read source before editing):\n'
             + '; '.join(entries))[:8000]
-
 
 def code_search(queries, rel='', context=2, max_matches=40, snapshots=None,
                 definitions=False):
@@ -821,11 +776,10 @@ def code_search(queries, rel='', context=2, max_matches=40, snapshots=None,
                     prefix += f'[definition {name}; read start={i + 1}, end={last}]\n'
                 row = rows[i]
                 anchor = line_anchor(i + 1, row)
-                # Keep minified lines bounded while showing the matching text.
                 if len(row) > 500:
                     left = max(0, hits.get(i, 0) - 100)
                     row = ('...' if left else '') + row[left:left + 500] + ' [line clipped]'
-                    anchor = f'{i + 1}:---'  # Excerpts cannot anchor whole-line edits.
+                    anchor = f'{i + 1}:---'
                 entry = f'{prefix}{anchor}|{row}\n'
                 if size + len(entry) > CODE_SEARCH_CHARS:
                     return ''.join(out) + truncated
@@ -982,14 +936,9 @@ def upstream(method, path, body=None, headers=None, retries=1):
     for host in UPSTREAM_HOSTS:
         for attempt in range(retries + 1):
             try:
-                conn = _conn(host, 60, SSL_CTX)
-                try:
-                    conn.request(method, path, body=body, headers=headers or {})
-                    resp = conn.getresponse()
-                    data, status = resp.read(), resp.status
-                    resp_headers = dict(resp.getheaders())
-                finally:
-                    conn.close()
+                status, data, resp_headers = _pooled_request(
+                    method, host, path, headers=headers, body=body,
+                    timeout=60, ctx=SSL_CTX)
             except Exception as e:
                 status, data, resp_headers = 502, f"conn: {e}".encode(), {}
             last = (status, data, resp_headers)
@@ -1091,8 +1040,6 @@ def ocr_stream_events(body, content_type):
                 raise Exception(
                     f'OCR {resp.status}: '
                     f"{resp.read()[:300].decode('utf-8', 'replace')}")
-            # Internal frame, swallowed by the ws relay: names the host that
-            # actually served the run so a correction can record its basis.
             yield {'type': '_serving_host', 'host': host}
             yield from _sse_frames(resp)
             return
@@ -1264,10 +1211,6 @@ class Session:
             self.state()
 
     def start(self, cfg, locked=''):
-        # Once only: the two worker loops exit on `alive`, which a second
-        # start never clears, so a client that sends start twice leaves the
-        # first pair running forever -- N starts on one socket, 2N threads
-        # racing over the same transcript state.
         if self.alive:
             self.log('system', 'start', 'already running')
             return
@@ -1352,6 +1295,215 @@ class Session:
         self.state()
         self.log('system', 'stop', 'Done')
         self._send({"t": "stopped"})
+class _AudioLaneState:
+    """Per-lane speech queue and response correlation state (F06)."""
+    def __init__(self, ws=None, listen=False, codec='pcm16'):
+        self.ws = ws
+        self.listen = bool(listen)
+        self.codec = 'opus' if codec == 'opus' else 'pcm16'
+        self.speak_q = asyncio.Queue()
+        self.speak_done = asyncio.Event()
+        self.prepaid_lines = []
+        self.active_stream = None
+        self.active_response_id = None
+        self.active_server_response_id = None
+        self.active_create_event_id = None
+        self.active_commit_event_id = None
+        self.active_audio_started = False
+        self.retired_response_ids = set()
+        self.pending_cancels = 0
+        self.drop_epoch = 0
+        self.pending_recoveries = set()
+
+from collections import deque
+
+INTERACTIVE_TOKEN = os.environ.get('PORTAL_INTERACTIVE_TOKEN', '')
+INTERACTIVE_ROLES = frozenset(('capture', 'agent', 'ui', 'adapter'))
+INTERACTIVE_EPHEMERAL_TYPES = frozenset(('audio.levels', 'stt.partial', 'frame'))
+INTERACTIVE_QUEUE_MAX = 64
+INTERACTIVE_HISTORY_MAX = 20
+INTERACTIVE_ARTIFACTS_MAX = 4
+INTERACTIVE_ARTIFACT_MAX_BYTES = 64 * 1024 * 1024
+INTERACTIVE_SEND_TIMEOUT = float(os.environ.get('PORTAL_SEND_TIMEOUT', '3'))
+
+
+class _InteractivePeer:
+    def __init__(self, peer_id, role, ws):
+        self.peer_id = peer_id
+        self.role = role
+        self.ws = ws
+        self.connected_at = int(time.time() * 1000)
+        self._buf = deque()
+        self._wake = asyncio.Event()
+        self.closed = False
+        self.dropped = 0
+        self.task = asyncio.create_task(self._pump())
+
+    def enqueue(self, payload, ephemeral=False):
+        if self.closed:
+            return
+        if len(self._buf) >= INTERACTIVE_QUEUE_MAX:
+            if ephemeral:
+                self.dropped += 1
+                return
+            removed = False
+            for i, (_, is_eph) in enumerate(self._buf):
+                if is_eph:
+                    del self._buf[i]
+                    self.dropped += 1
+                    removed = True
+                    break
+            if not removed:
+                self._buf.popleft()
+                self.dropped += 1
+        self._buf.append((payload, ephemeral))
+        self._wake.set()
+
+    async def _pump(self):
+        try:
+            while not self.closed:
+                if not self._buf:
+                    self._wake.clear()
+                    await self._wake.wait()
+                    continue
+                payload, _ = self._buf.popleft()
+                await asyncio.wait_for(self.ws.send(payload), timeout=INTERACTIVE_SEND_TIMEOUT)
+        except Exception:
+            self.closed = True
+            try:
+                await self.ws.close(1011, 'slow peer')
+            except Exception:
+                pass
+
+    async def close(self, code=1000, reason=''):
+        self.closed = True
+        self._wake.set()
+        if self.task and not self.task.done():
+            self.task.cancel()
+        try:
+            await self.ws.close(code, reason)
+        except Exception:
+            pass
+
+
+class _InteractiveHub:
+    """In-memory pub/sub + binary relay for ?intent=interactive inside a Room."""
+    def __init__(self, room_name):
+        self.room_name = room_name
+        self.peers = {}
+        self.streams = []
+        self.contexts = {}
+        self.agent_status = None
+        self.session_meta = None
+        self.recent = deque(maxlen=INTERACTIVE_HISTORY_MAX)
+        self.artifacts = {}
+        self._artifact_order = []
+        self._artifact_dir = None
+        self._seq = 0
+
+    def next_seq(self):
+        self._seq += 1
+        return self._seq
+
+    def peer_list(self):
+        return [
+            {'peer': p.peer_id, 'role': p.role, 'connected_at': p.connected_at}
+            for p in self.peers.values()
+        ]
+
+    def snapshot(self):
+        return {
+            'v': 1,
+            't': 'room.state',
+            'seq': self.next_seq(),
+            'ts': int(time.time() * 1000),
+            'room': self.room_name,
+            'd': {
+                'peers': self.peer_list(),
+                'streams': self.streams,
+                'contexts': self.contexts,
+                'agent_status': self.agent_status,
+                'session_meta': self.session_meta,
+                'artifacts': [
+                    {k: v for k, v in a.items() if k != 'path'}
+                    for a in self.artifacts.values() if a.get('ready')
+                ],
+                'recent': list(self.recent),
+            },
+        }
+
+    def fanout(self, sender_id, payload, to=None, ephemeral=False):
+        targets = set(to) if isinstance(to, list) and to else None
+        for pid, peer in list(self.peers.items()):
+            if pid == sender_id or peer.closed:
+                continue
+            if targets is not None and peer.role not in targets and pid not in targets:
+                continue
+            peer.enqueue(payload, ephemeral=ephemeral)
+
+    def _ensure_artifact_dir(self):
+        if self._artifact_dir is None:
+            self._artifact_dir = tempfile.mkdtemp(prefix='portal-art-')
+        return self._artifact_dir
+
+    def write_artifact_chunk(self, art_id, name, mime, chunk, done, reset=False):
+        safe_id = re.sub(r'[^A-Za-z0-9._-]', '_', str(art_id or ''))[:80]
+        if not safe_id:
+            raise ValueError('artifact id required')
+        entry = self.artifacts.get(safe_id)
+        if entry is None or reset:
+            art_dir = self._ensure_artifact_dir()
+            path = os.path.join(art_dir, safe_id)
+            if entry is not None:
+                try:
+                    os.unlink(entry['path'])
+                except OSError:
+                    pass
+            entry = {
+                'id': safe_id,
+                'name': str(name or safe_id)[:120],
+                'mime': str(mime or 'application/octet-stream')[:80],
+                'path': path,
+                'size': 0,
+                'ready': False,
+                'ts': int(time.time() * 1000),
+                'url': f'/interactive/artifact/{quote(self.room_name, safe="")}/{quote(safe_id, safe="")}',
+            }
+            self.artifacts[safe_id] = entry
+            if safe_id in self._artifact_order:
+                self._artifact_order.remove(safe_id)
+            self._artifact_order.append(safe_id)
+            while len(self._artifact_order) > INTERACTIVE_ARTIFACTS_MAX:
+                old_id = self._artifact_order.pop(0)
+                old = self.artifacts.pop(old_id, None)
+                if old:
+                    try:
+                        os.unlink(old['path'])
+                    except OSError:
+                        pass
+            mode = 'wb'
+        else:
+            mode = 'ab'
+        new_size = entry['size'] + len(chunk)
+        if new_size > INTERACTIVE_ARTIFACT_MAX_BYTES:
+            raise ValueError(f'artifact exceeds {INTERACTIVE_ARTIFACT_MAX_BYTES} byte limit')
+        with open(entry['path'], mode) as f:
+            if chunk:
+                f.write(chunk)
+        entry['size'] = new_size
+        entry['ts'] = int(time.time() * 1000)
+        if done:
+            entry['ready'] = True
+        return entry
+
+    def cleanup(self):
+        if self._artifact_dir:
+            shutil.rmtree(self._artifact_dir, ignore_errors=True)
+            self._artifact_dir = None
+        self.artifacts.clear()
+        self._artifact_order.clear()
+
+
 class Room:
     def __init__(self, name):
         self.name = name
@@ -1374,8 +1526,8 @@ class Room:
         self.speak_first = True
         self.turn = {}
         self.meta_turn = False
-        self.tts_voice = ''
-        self.tts_rate = 1.0
+        self.tts_voice = DEFAULT_TTS_VOICE
+        self.tts_rate = DEFAULT_TTS_RATE
         self.prompt = ''
         self.skills = []
         self.code = False
@@ -1387,16 +1539,123 @@ class Room:
         self.notes = ""
         self.recent_images = []
         self.parked = None
-        self.speak_q = asyncio.Queue()
-        self.speak_done = asyncio.Event()
+        self._lane = _AudioLaneState()
+        self.stream_text_ok = True
+        self.speculative = None
         self.last_activity = time.time()
         self.turn_task = None
         self.turn_abort = None
         self.turn_gen = 0
+        self.speech_muted_gen = None
+        self.n5 = None
+        self.n5_clients = set()
+        self.interactive = _InteractiveHub(name)
+
+    @property
+    def speak_q(self):
+        return self._lane.speak_q
+
+    @speak_q.setter
+    def speak_q(self, val):
+        self._lane.speak_q = val
+
+    @property
+    def speak_done(self):
+        return self._lane.speak_done
+
+    @speak_done.setter
+    def speak_done(self, val):
+        self._lane.speak_done = val
+
+    @property
+    def prepaid_lines(self):
+        return self._lane.prepaid_lines
+
+    @prepaid_lines.setter
+    def prepaid_lines(self, val):
+        self._lane.prepaid_lines = val
+
+    @property
+    def active_stream(self):
+        return self._lane.active_stream
+
+    @active_stream.setter
+    def active_stream(self, val):
+        self._lane.active_stream = val
+
+    @property
+    def active_response_id(self):
+        return self._lane.active_response_id
+
+    @active_response_id.setter
+    def active_response_id(self, val):
+        self._lane.active_response_id = val
+
+    @property
+    def active_server_response_id(self):
+        return self._lane.active_server_response_id
+
+    @active_server_response_id.setter
+    def active_server_response_id(self, val):
+        self._lane.active_server_response_id = val
+
+    @property
+    def active_create_event_id(self):
+        return self._lane.active_create_event_id
+
+    @active_create_event_id.setter
+    def active_create_event_id(self, val):
+        self._lane.active_create_event_id = val
+
+    @property
+    def active_commit_event_id(self):
+        return self._lane.active_commit_event_id
+
+    @active_commit_event_id.setter
+    def active_commit_event_id(self, val):
+        self._lane.active_commit_event_id = val
+
+    @property
+    def active_audio_started(self):
+        return self._lane.active_audio_started
+
+    @active_audio_started.setter
+    def active_audio_started(self, val):
+        self._lane.active_audio_started = val
+
+    @property
+    def retired_response_ids(self):
+        return self._lane.retired_response_ids
+
+    @retired_response_ids.setter
+    def retired_response_ids(self, val):
+        self._lane.retired_response_ids = val
+
+    @property
+    def pending_cancels(self):
+        return self._lane.pending_cancels
+
+    @pending_cancels.setter
+    def pending_cancels(self, val):
+        self._lane.pending_cancels = val
+
+    @property
+    def drop_epoch(self):
+        return self._lane.drop_epoch
+
+    @drop_epoch.setter
+    def drop_epoch(self, val):
+        self._lane.drop_epoch = val
+
+    @property
+    def pending_recoveries(self):
+        return self._lane.pending_recoveries
+
+    @pending_recoveries.setter
+    def pending_recoveries(self, val):
+        self._lane.pending_recoveries = val
 ROOMS = {}
 
-# The event loop keeps only weak references to tasks; hold one here or a
-# fire-and-forget turn can be garbage collected mid-flight.
 TASKS = set()
 
 def spawn(coro):
@@ -1447,21 +1706,16 @@ def get_room(name):
             spawn(refresh_notes(room))
     return room
 
-# Rooms are created on demand by name and nothing authenticates that name, so
-# without a sweep anyone who can reach the port can mint permanent Room
-# objects -- each holding a history, notes, recent captures and re-armed
-# reminder timers. A room nobody is attached to and nothing is running in is
-# not state worth keeping: the trajectory store already holds the durable
-# half, and naming the room again rebuilds the rest.
 ROOM_TTL = float(os.environ.get('PORTAL_ROOM_TTL', '3600'))
 ROOM_SWEEP_EVERY = float(os.environ.get('PORTAL_ROOM_SWEEP_EVERY', '300'))
 
 def idle_rooms(now=None):
     """The rooms a sweep may drop: nobody connected, no bridge, no audio
-    lane, no turn running, and quiet for longer than the TTL."""
+    lane, no interactive peers, no turn running, and quiet for longer than the TTL."""
     now = time.time() if now is None else now
     return [name for name, room in ROOMS.items()
             if not room.clients and room.bridge is None and room.audio is None
+            and not room.interactive.peers
             and not room.turn_lock.locked()
             and now - room.last_activity > ROOM_TTL]
 
@@ -1469,7 +1723,9 @@ async def sweep_rooms():
     while True:
         await asyncio.sleep(ROOM_SWEEP_EVERY)
         for name in idle_rooms():
-            ROOMS.pop(name, None)
+            room = ROOMS.pop(name, None)
+            if room is not None:
+                room.interactive.cleanup()
 
 def _split_host(host, tls=True):
     """(tls, netloc) for a host that may carry an explicit scheme. A bare
@@ -1489,18 +1745,171 @@ def _conn(host, timeout, ctx=None, tls=True):
     return http.client.HTTPSConnection(netloc, context=ctx or AGENT_SSL_CTX,
                                        timeout=timeout)
 
+
+_POOL_MAX_PER_KEY = 4
+_POOL_IDLE_TTL = 45.0
+_IDEMPOTENT_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'})
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+
+def _close_quietly(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _sock_is_stale(conn):
+    sock = getattr(conn, 'sock', None)
+    if sock is None:
+        return False
+    try:
+        if hasattr(sock, 'pending') and sock.pending() > 0:
+            return True
+        r, _, _ = select.select([sock], [], [], 0)
+        return bool(r)
+    except (OSError, ValueError):
+        return True
+
+
+def _has_conn_close(headers):
+    items = headers.items() if isinstance(headers, dict) else headers
+    for k, v in items:
+        if k.lower() == 'connection':
+            if any(tok.strip().lower() == 'close' for tok in str(v).split(',')):
+                return True
+    return False
+
+
+class _KeepAlivePool:
+    """Stdlib per-(tls, netloc, ctx_id) LifoQueue keep-alive pool with idle TTL."""
+
+    def __init__(self, maxsize=_POOL_MAX_PER_KEY, idle_ttl=_POOL_IDLE_TTL):
+        self._maxsize = maxsize
+        self._idle_ttl = idle_ttl
+        self._lock = threading.Lock()
+        self._pools = {}
+
+    def _key(self, tls, netloc, ctx):
+        ctx_id = id(ctx) if tls else 0
+        # Include the connection factory identity so test doubles patching
+        # http.client.HTTP(S)Connection never collide across test cases.
+        cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
+        return (bool(tls), netloc, ctx_id, id(cls))
+
+    def _bucket(self, key):
+        with self._lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=self._maxsize)
+                self._pools[key] = q
+            return q
+
+    def acquire(self, host, timeout, ctx=None, tls=True):
+        """Return (conn, key, reused) using a live pooled socket when available."""
+        eff_tls, netloc = _split_host(host, tls)
+        eff_ctx = (ctx or AGENT_SSL_CTX) if eff_tls else None
+        key = self._key(eff_tls, netloc, eff_ctx)
+        q = self._bucket(key)
+        now = time.monotonic()
+        while True:
+            try:
+                conn, ts = q.get_nowait()
+            except queue.Empty:
+                break
+            if now - ts > self._idle_ttl or _sock_is_stale(conn):
+                _close_quietly(conn)
+                continue
+            conn.timeout = timeout
+            sock = getattr(conn, 'sock', None)
+            if sock is not None:
+                try:
+                    sock.settimeout(timeout)
+                except OSError:
+                    _close_quietly(conn)
+                    continue
+            return conn, key, True
+        return _conn(host, timeout, ctx=ctx, tls=tls), key, False
+
+    def release(self, key, conn):
+        """Return a clean connection to the pool, or close it if the bucket is full."""
+        q = self._bucket(key)
+        try:
+            q.put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            _close_quietly(conn)
+
+    def clear(self):
+        with self._lock:
+            buckets = list(self._pools.values())
+            self._pools.clear()
+        for q in buckets:
+            while True:
+                try:
+                    conn, _ = q.get_nowait()
+                except queue.Empty:
+                    break
+                _close_quietly(conn)
+
+
+_HTTP_POOL = _KeepAlivePool()
+
+
+def _pooled_request(method, host, path, headers=None, body=None,
+                    timeout=60, ctx=None, tls=True, pool=None):
+    """Execute one HTTP(S) request using the keep-alive pool.
+
+    Retries once on a stale pooled socket for idempotent methods or when the
+    failure occurred before the request body was written. Discards the socket
+    on Connection: close or error responses.
+    """
+    pool = pool or _HTTP_POOL
+    req_headers = headers or {}
+    idempotent = method.upper() in _IDEMPOTENT_METHODS
+    for attempt in range(2):
+        conn, key, reused = pool.acquire(host, timeout, ctx=ctx, tls=tls)
+        stage = 'request'
+        try:
+            conn.request(method, path, body=body, headers=req_headers)
+            stage = 'response'
+            resp = conn.getresponse()
+            data, status = resp.read(), resp.status
+            resp_headers_list = resp.getheaders()
+            resp_headers = dict(resp_headers_list)
+        except _STALE_CONN_ERRORS:
+            _close_quietly(conn)
+            can_retry = reused and attempt == 0 and (
+                idempotent or body is None or stage == 'request'
+            )
+            if can_retry:
+                continue
+            raise
+        except Exception:
+            _close_quietly(conn)
+            raise
+        if (status >= 400
+                or getattr(resp, 'will_close', False)
+                or _has_conn_close(req_headers)
+                or _has_conn_close(resp_headers_list)):
+            _close_quietly(conn)
+        else:
+            pool.release(key, conn)
+        return status, data, resp_headers
+
+
 def _http_error(host, path, status, data):
     return Exception(f"{host}{path} {status}: {data[:300].decode('utf-8', 'replace')}")
 
 def _request_json(method, host, path, headers, body=None, timeout=120, tls=True):
     """Blocking HTTP(S) request returning parsed JSON (run in an executor)."""
-    conn = _conn(host, timeout, tls=tls)
-    try:
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        data, status = resp.read(), resp.status
-    finally:
-        conn.close()
+    status, data, _ = _pooled_request(
+        method, host, path, headers=headers, body=body,
+        timeout=timeout, tls=tls)
     if status != 200:
         raise _http_error(host, path, status, data)
     return json.loads(data)
@@ -1681,10 +2090,6 @@ class AnthropicBackend:
             if typ == "content_block_start":
                 block = dict(ev.get("content_block") or {})
                 btype = block.get("type")
-                # Each block type is seeded with the field its own deltas
-                # append to, and with nothing else: these blocks go back into
-                # history verbatim, and a thinking block carrying a stray
-                # empty text field is not a block the API will take back.
                 if btype == "tool_use":
                     block["input"] = {}
                 elif btype == "thinking":
@@ -1762,10 +2167,6 @@ class AnthropicBackend:
             payload["thinking"] = think_config()
         if tools:
             payload["tools"] = tools
-            # Thinking and a forced tool are mutually exclusive upstream: a
-            # tool_choice of "any" is refused while thinking is on. The force
-            # is an opening nudge, the thinking is what the reader asked for,
-            # so the nudge is what gives way.
             if force_tool and not think:
                 payload["tool_choice"] = ({"type": "tool", "name": force_tool}
                                           if isinstance(force_tool, str)
@@ -1810,10 +2211,6 @@ class AnthropicBackend:
             blocks.append(b)
         return [{"role": "user", "content": blocks}]
 
-# Portal's own tools may be recovered from leaked markup: they run in this
-# process under the same argument validation as a structured call. Bridge
-# tools (files, shell, tmux, MCP) never are -- nothing side-effecting on the
-# user's machine runs from text.
 TEXT_RECOVERABLE = frozenset({
     'say', 'end_turn', 'tune_voice', 'now', 'set_reminder',
     'set_turn_detection', 'hold', 'resume', 'chime',
@@ -1828,7 +2225,6 @@ def parse_envelope(raw):
     try:
         call, end = json.JSONDecoder().raw_decode(raw)
     except ValueError:
-        # Report the fault where a reader of the closed form sees it.
         head, sep, _ = raw.partition('</tool_call>')
         if sep:
             json.loads(head.strip())
@@ -1874,7 +2270,6 @@ def unwrap_envelope_name(fn):
                 'arguments': json.dumps(call['arguments'])}
     return fn
 
-
 def protocol_diagnostic(resp, tools):
     """Only the rejected model submission, never the request or credentials."""
     if resp.get('diagnostic'):
@@ -1892,8 +2287,6 @@ def protocol_diagnostic(resp, tools):
         except (ValueError, TypeError) as e:
             error = str(e)
     return {'submission': content, 'validation_error': error}
-
-
 
 def protocol_feedback(resp, tools, *, code_json=False, anthropic=False):
     """Explain the rejection in the protocol used by the next request.
@@ -1938,7 +2331,6 @@ def protocol_feedback(resp, tools, *, code_json=False, anthropic=False):
         "If those results already answer the request, finish using this turn's "
         "normal answer format. Do not report success until a tool result confirms it.")
 
-
 def recover_code_call(msg, tools):
     """A gateway can leak complete calls into content even in required mode
     (observed: every tool round after the first on a speaches-plus gateway, the
@@ -1959,15 +2351,12 @@ def recover_code_call(msg, tools):
              'function': {'name': c['name'], 'arguments': json.dumps(c['arguments'])}}
             for c in calls]
 
-
 CODE_PROTOCOL = os.environ.get('PORTAL_CODE_PROTOCOL', 'auto')
 SPEACHES_HOSTS = frozenset(h.strip() for h in
                            os.environ.get('PORTAL_SPEACHES_HOSTS', '').split(',') if h.strip())
 
-
 def json_code_protocol(host):
     return CODE_PROTOCOL == 'json' or (CODE_PROTOCOL == 'auto' and host in SPEACHES_HOSTS)
-
 
 def code_history(history):
     """Plain JSON actions/results avoid re-triggering a broken tool template.
@@ -1988,7 +2377,6 @@ def code_history(history):
         else:
             out.append({'role': m['role'], 'content': m.get('content') or ''})
     return out
-
 
 class OpenAIBackend:
     def call_code(self, system, history, tools, key, host, model, on_delta=None,
@@ -2027,9 +2415,6 @@ class OpenAIBackend:
             "Browser display and event logic are separate from backend tool schemas. "
             "Available actions this step: " + ', '.join(sorted(allowed & {
                 'code_search', 'code_read', 'patch_propose', 'patch_list'})) + ', finish.')
-        # The gateway implements a small JSON-schema subset (no anyOf and
-        # it emits only required properties). Use a fixed flat record, then
-        # pass only the chosen action's fields to the normal tool validator.
         shapes = {
             'code_search': ('queries', 'path', 'definitions'),
             'code_read': ('path', 'start', 'end'),
@@ -2045,9 +2430,6 @@ class OpenAIBackend:
             'op': {'type': 'string', 'enum': ['replace', 'insert_before', 'insert_after']}}
         schema = {'type': 'object', 'properties': properties,
                   'required': list(properties), 'additionalProperties': False}
-        # Reorient each decision around the user's request. Long sequences
-        # of assistant actions otherwise anchor this model on its first search
-        # even when that search found a similarly named, irrelevant subsystem.
         images = []
         def message_text(content, keep_images=False):
             if isinstance(content, str):
@@ -2075,9 +2457,6 @@ class OpenAIBackend:
                    'response_format': {'type': 'json_schema', 'json_schema': {
                        'name': 'portal_code_action', 'schema': schema, 'strict': True}}}
         if host in SPEACHES_HOSTS:
-            # This gateway disables thinking for guided output unless asked
-            # explicitly (speaches-plus resolve_guided_think_close). Coding
-            # needs the model's reasoning before the constrained JSON action.
             payload['chat_template_kwargs'] = {'enable_thinking': True}
             payload['enable_thinking'] = True
         headers = {'Authorization': 'Bearer ' + key} if key else {}
@@ -2090,8 +2469,6 @@ class OpenAIBackend:
         else:
             payload['stream'] = True
             payload['stream_options'] = {'include_usage': True}
-            # JSON control text is not prose to render or speak. Completed
-            # calls still emit their usual tool activity event below.
             msg = self.stream(host, payload, headers, lambda _: None, None, on_think, abort)
         raw = msg.get('content') or ''
         uses, calls = [], []
@@ -2112,8 +2489,6 @@ class OpenAIBackend:
             elif name in allowed & {'code_search', 'code_read', 'patch_propose', 'patch_list'}:
                 args = {k: action[k] for k in shapes[name] if k in action}
                 if name == 'code_search' and isinstance(args.get('queries'), str):
-                    # The flat wire record uses | for literal alternatives;
-                    # the public code_search API keeps literal string semantics.
                     query = args['queries']
                     if '|' in query:
                         args['queries'] = [q.strip() for q in query.split('|') if q.strip()]
@@ -2164,18 +2539,12 @@ class OpenAIBackend:
             if chunk.get("error"):
                 raise Exception(f"{host}/v1/chat/completions stream: "
                                 + json.dumps(chunk["error"])[:300])
-            # Only a server asked for it, or one that volunteers it, puts
-            # usage on the stream; it rides its own trailing chunk.
             if isinstance(chunk.get("usage"), dict):
                 usage = chunk["usage"]
             choices = chunk.get("choices") or []
             if not choices:
                 continue
             delta = choices[0].get("delta") or {}
-            # A reasoning model behind an OpenAI-shaped server puts its
-            # thinking on a second field -- reasoning_content on vLLM, SGLang
-            # and DeepSeek, reasoning elsewhere. Nothing is requested for it:
-            # it arrives when the server has it to give.
             reason = delta.get("reasoning_content") or delta.get("reasoning")
             if reason:
                 reasoned.append(reason)
@@ -2298,10 +2667,6 @@ class OpenAIBackend:
         return [{"role": "tool", "tool_call_id": tid, "content": content}
                 for tid, content, is_error in results]
 
-# A reply can die halfway through a sentence: the model server OOMs on the
-# draft model, the proxy in front of it falls over, the socket drops. All of
-# those are worth one more attempt, and none of them are worth showing the
-# reader as a raw litellm traceback.
 TRANSIENT_SIGNS = (
     'out of memory', 'out_of_memory', 'overloaded', 'rate limit',
     'rate_limit', 'too many requests', 'timed out', 'timeout',
@@ -2330,12 +2695,6 @@ def transient(err):
     return (any(sign in low for sign in TRANSIENT_SIGNS)
             or bool(TRANSIENT_STATUS.search(raw)))
 
-# An upstream saying "I am up, but not ready yet" in its own words:
-# speaches-plus binds its socket before it loads and answers 503
-# model_load_in_progress until the weights are in, and the AI vhost turns a
-# refused connection into 503 upstream_warming. Both mean wait, not fail --
-# and a model server loading a 27B checkpoint takes long enough that the
-# difference is the whole reader experience.
 WARMING_SIGNS = ('model_load_in_progress', 'upstream_warming',
                  '"status": "starting"', '"status":"starting"',
                  'speaches-plus is loading models')
@@ -2351,9 +2710,6 @@ def explain(err, attempts=0):
     ... DriverError(CUDA_ERROR_OUT_OF_MEMORY' -- true, and unreadable."""
     raw = ' '.join(str(err).split())
     low = raw.lower()
-    # Said before the EXPLAIN table, which would otherwise read a warming
-    # server's 503 as "overloaded" -- the opposite advice, since the fix is to
-    # wait rather than to back off or pick another model.
     if warming(raw):
         return ('the model server is starting up and loading its models; '
                 f'this turn is waiting for it ({raw[:160]})')
@@ -2369,51 +2725,21 @@ AGENT_BACKEND = BACKENDS.get(AGENT_API, BACKENDS['anthropic'])
 READ_ONLY_BRIDGE_TOOLS = frozenset({'list_dir', 'read_file', 'read_bytes',
                                     'grep'})
 WRITE_BRIDGE_TOOLS = frozenset({'write_file', 'edit_file'})
-# Console-side power: the bridge only advertises these when its operator
-# passed --shell/--tmux/--agents, and every call is ask-gated at the bridge
-# (60s human approval window) before anything runs. The server's only job is
-# to pass the names through and wait long enough for a human to answer.
 EXEC_BRIDGE_TOOLS = frozenset({'sh_run', 'tmux_list', 'tmux_read',
                                'tmux_run', 'tmux_wait', 'tmux_send',
-                               'agent_run', 'claude_list', 'claude_ask',
+                               'agent_run', 'agy_list', 'agy_ask',
+                               'claude_list', 'claude_ask',
                                'codex_list', 'codex_ask'})
-# Tools the bridge forwards from an MCP server (--mcp) arrive under this
-# prefix with their own schemas; they are exec-class: ask-gated at the
-# bridge and given the long wait.
 MCP_TOOL_PREFIX = 'mcp_'
 
 def exec_class(name):
     return name in EXEC_BRIDGE_TOOLS or str(name).startswith(MCP_TOOL_PREFIX)
-# 60s of human approval at the bridge + the bridge's largest default
-# execution window (300s for tmux_run/tmux_wait/agent_run/claude_ask) + slack. A call asking for
-# a longer timeout_s (the bridge caps it at 600s) extends its own wait in
-# call_bridge_tool instead of raising this floor for everyone.
 EXEC_TOOL_TIMEOUT = 60 + 300 + 30
-# The bridge TUI can promote ANY advertised tool to 'ask' at runtime, so
-# even fs tools may block for the full 60s approval window before they run.
-# Every bridge call therefore waits out that window plus slack; otherwise a
-# late approval is discarded as a timeout and a bridge-side auto-deny (which
-# fires at exactly 60s) misreports as 'timed out' instead of showing the
-# human-did-not-approve text.
 ASK_TOOL_TIMEOUT = 60 + 30
 
-# The operator's tap. Room names are the only credential a portal has, so
-# the admin surface must never be reachable remotely: only a loopback peer
-# may open it, and it is read-only observation -- nothing received on it is
-# acted upon (observation first, control later). It mirrors room_broadcast
-# frames only, which are always JSON: PCM never travels through
-# room_broadcast, so no audio can leak onto this lane by construction.
 ADMIN_OBSERVERS = set()
 ADMIN_SNAPSHOT_EVERY = float(os.environ.get('PORTAL_ADMIN_SNAPSHOT_EVERY',
                                             '3'))
-# The peer check alone is not a boundary in the deployment this is written
-# for: a reverse proxy terminating TLS on the same machine makes EVERY remote
-# connection a loopback one, so the lane that mirrors every room's traffic
-# would answer the whole internet while still passing admin_peer_ok. A token
-# is what distinguishes the operator from whoever reached the vhost. Unset it
-# stays loopback-only, which is the right default for a portal run by hand on
-# a laptop and the wrong one for anything behind a proxy -- so the module sets
-# it, and startup says so when it is missing.
 ADMIN_TOKEN = os.environ.get('PORTAL_ADMIN_TOKEN', '')
 def peer_host(ws):
     addr = getattr(ws, 'remote_address', None)
@@ -2484,8 +2810,6 @@ async def admin_handler(ws, token=''):
                     return
         ticker = asyncio.create_task(resend())
         async for message in ws:
-            # Read-only lane: whatever arrives -- chat, config, reset -- is
-            # dropped on the floor, never routed anywhere.
             continue
     except websockets.exceptions.ConnectionClosed:
         pass
@@ -2494,12 +2818,18 @@ async def admin_handler(ws, token=''):
             ticker.cancel()
         ADMIN_OBSERVERS.discard(ws)
 
-# A client that stops reading (a backgrounded phone tab, a dead link the
-# kernel has not noticed) fills its socket buffer and then blocks send for
-# everyone in the room; past this wait it is dropped so the turn goes on.
 SEND_TIMEOUT = float(os.environ.get('PORTAL_SEND_TIMEOUT', '3'))
 
-async def room_broadcast(room, obj, exclude=None):
+TURN_ERR_FRAME = 'chat_err'
+TURN_FINAL_FRAME = 'chat_final'
+TURN_USER_FRAME = 'chat_user'
+TURN_FRAMES = frozenset({
+    'chat_user', 'chat_start', 'chat_delta', 'tool_delta', 'think_delta',
+    'chat_call', 'say', 'tool_result', 'context', 'chat_final', 'chat_cut',
+    'chat_err', 'chat_retry',
+})
+
+async def _send_room_broadcast(room, obj, exclude=None):
     room.last_activity = time.time()
     data = json.dumps(obj)
     for ws in list(room.clients):
@@ -2514,17 +2844,27 @@ async def room_broadcast(room, obj, exclude=None):
                 spawn(ws.close())
     admin_mirror(room, obj)
 
+async def room_broadcast(room, obj, exclude=None):
+    spec = getattr(room, '_spec', None)
+    real = getattr(room, '_real', room)
+    if spec is not None and obj.get("t") in TURN_FRAMES:
+        if spec.is_speculative:
+            if obj.get("t") == TURN_ERR_FRAME:
+                spec.abort()
+                return
+            spec.staged_frames.append((obj, exclude))
+            return
+        if spec.is_aborted:
+            return
+        await spec.flush_frames()
+    await _send_room_broadcast(real, obj, exclude=exclude)
+
 def bridge_status_msg(room):
     return {"t": "bridge", "connected": room.bridge is not None,
             "root": room.root, "write": room.write,
             "caps": room.caps, "page": PAGE_ID,
             "tools": [t.get("name") for t in room.tools]}
 
-# What the model is told about the folder, and it is told every turn: a static
-# prompt that only says "you may have file tools" produces the two failures
-# this section exists to stop -- a listing invented out of nothing (complete
-# with a plausible Windows path the user has never seen), and "I don't see
-# anything called that" from a model that never ran a search.
 BRIDGE_BRIEF = (
     "A console bridge is attached to {root} on the user's machine. \"this "
     "folder\", \"the project\", \"the repo\" and any unqualified path mean "
@@ -2546,9 +2886,6 @@ BRIDGE_BRIEF = (
     "Wait for results before issuing calls that depend on them; keep edits "
     "and other state-changing actions in separate rounds."
 )
-# Appended when the bridge advertises the claude_* tools. The framing is the
-# point: a model told only that it can send text to a pane treats the other
-# session as a subprocess and relays its answer as its own reading.
 CLAUDE_BRIEF = (
     "claude_list and claude_ask reach OTHER Claude Code sessions running in "
     "terminal panes on that machine. They are peers working in their own "
@@ -2568,9 +2905,6 @@ NO_BRIDGE_BRIEF = (
     "rather than guessing at a path, a listing or a file's contents."
 )
 
-# With a live audio lane the model drives its own turn: plain text is a
-# working log on screen, the user only hears what goes through say, and the
-# turn runs until end_turn. PORTAL_META=0 switches the mechanism off.
 META_BRIEF = (
     "You are in a live voice loop. Plain text you write is a working log "
     "shown on the user's screen but never spoken; the user only HEARS what "
@@ -2637,8 +2971,6 @@ META_TOOLS = [
      "input_schema": {"type": "object", "properties": {}}},
 ]
 
-# Offered only when PORTAL_DATA_DIR gave the room a store to land in, on
-# the folder-bridge precedent: no backing config, no tool.
 TRAJECTORY_TOOLS = [
     {"name": "remember",
      "description": "Store one durable fact about this room or user. It "
@@ -2671,10 +3003,6 @@ TRAJECTORY_BRIEF = (
 def trajectory_tools():
     return TRAJECTORY_TOOLS if TRAJECTORY is not None else []
 
-# Sub-agents: parallel children of one turn, each on its own brief with a
-# fresh history, the room's read-only tools and a small step budget. They
-# cannot speak, write, remember or spawn; their reports come back as the one
-# tool result, so the parent's context carries the findings, not the reads.
 SUBAGENT_STEPS = int(os.environ.get('PORTAL_SUBAGENT_STEPS', '8'))
 SUBAGENTS_MAX = int(os.environ.get('PORTAL_SUBAGENTS_MAX', '4'))
 SUBAGENT_TIMEOUT = float(os.environ.get('PORTAL_SUBAGENT_TIMEOUT', '600'))
@@ -2703,6 +3031,7 @@ SPAWN_BRIEF = (
     "before calling it, and give each brief everything it needs, since a "
     "sub-agent sees none of this conversation."
 )
+SPAWN_TYPED_BRIEF = SPAWN_BRIEF.replace("say one line", "write one line")
 SUBAGENT_SYSTEM = (
     "You are a sub-agent spawned for one task by an assistant that is "
     "talking to a user. Do the task with the tools you have -- search and "
@@ -2790,8 +3119,6 @@ async def run_subagent(room, agent, backend, label, brief, tools):
             nudge(child.history, "Your tool budget is spent. Report now from "
                   "what you have already read, and name what you did not "
                   "get to.")
-        # Streams like the parent so one upstream shape serves both; the
-        # fragments go nowhere, a child's working text is not the room's.
         resp = await call_agent(child, backend, SUBAGENT_SYSTEM,
                                 None if last else wire, agent,
                                 (lambda piece: None) if AGENT_STREAM else None,
@@ -2928,10 +3255,6 @@ def retire_rejected(rejected, step=None):
                     h["content"] = "[rejected call, retried]"
     rejected[:] = keep
 
-# Offered only when UPSTREAM_HOSTS gives ocr_image a /v1/ocr to post to, on
-# the same precedent: no backing config, no tool. Only natively-sent captures
-# are re-readable -- an ocr-mode capture was already consumed to text, so
-# there is nothing left to read and that is correct, not a gap.
 OCR_TOOL = [
     {"name": "ocr",
      "description": "Read the exact text out of a recently attached "
@@ -2945,12 +3268,6 @@ OCR_TOOL = [
 def ocr_tools():
     return OCR_TOOL if UPSTREAM_HOSTS else []
 
-# Web egress exists only through a forward proxy: with PORTAL_FETCH_PROXY
-# unset neither web tool is offered and no fetch code path is reachable. The
-# fetchproxies chains are SOCKS5; what belongs here is their HTTP bridge
-# (gost -L http://... -F socks5://:chainport), the shape nitter chains
-# through. Kagi rides the same proxy -- the server never dials any target
-# host directly.
 FETCH_PROXY = os.environ.get('PORTAL_FETCH_PROXY', '')
 KAGI_KEY = os.environ.get('PORTAL_KAGI_KEY', '')
 KAGI_URL = 'https://kagi.com/api/v0/search?q='
@@ -3055,8 +3372,9 @@ CODE_BRIEF = (
     "numbers before the colon and complete lines without prefixes. A patch "
     "exists only after patch_propose returns success; then tell the user "
     "its name and that Settings > Code is where it is reviewed and "
-    "enabled. To ask a question, say it and end_turn."
+    "enabled."
 )
+CODE_META_TAIL = "To ask a question, say it and end_turn."
 
 def code_tools(room):
     """The patch tools ride only in a room whose client pressed the wrench:
@@ -3250,7 +3568,6 @@ async def arm_reminder(room, inp):
         now = datetime.now()
         due = now.replace(hour=int(m.group(1)), minute=int(m.group(2)),
                           second=0, microsecond=0)
-        # A clock time already behind us means tomorrow, not right now.
         if due <= now:
             due += timedelta(days=1)
         delay = (due - now).total_seconds()
@@ -3311,24 +3628,17 @@ def usage_of(raw):
     return {"in": tin, "out": tout, "cached": cached}
 
 def meta_mode(room):
-    # getattr: system_for is also fed stripped-down room doubles that never
-    # carried an audio lane.
     return META_ON and getattr(room, 'audio', None) is not None
 
 def offered_tools(room):
     """Every tool the next call in this room would carry."""
     bridge_tools = room.tools if (room.bridge and room.tools) else []
     return (list(bridge_tools)
-            + (META_TOOLS + ocr_tools() + trajectory_tools()
-               + (web_tools() if getattr(room, "web", False) else [])
-               + code_tools(room) + spawn_tools(room)
-               if meta_mode(room) else []))
+            + (META_TOOLS if meta_mode(room) else [])
+            + ocr_tools() + trajectory_tools()
+            + (web_tools() if getattr(room, "web", False) else [])
+            + code_tools(room) + spawn_tools(room))
 
-# What fills the context: the page's ring. Counted in characters of what the
-# next call would carry, split the way a reader thinks about it, with the
-# picture count alongside since base64 length says nothing about the tokens
-# a picture costs. Tokens are estimated at four characters each unless the
-# last call reported its own count, which the frame carries as `usage`.
 IMAGE_TOKEN_ESTIMATE = 1500
 
 CONTEXT_PARTS = ("system", "tools", "user", "replies", "thinking",
@@ -3406,6 +3716,9 @@ async def finish(room, stats, usage, frame):
     same frame that ends the turn. Between rounds the split rides its
     own context frame, since a tool result is what fills the ring."""
     await room_broadcast(room, {**frame, "context": await safe_context(room, stats, usage)})
+    spec = getattr(room, '_spec', None)
+    if spec is not None and frame.get("t") == TURN_FINAL_FRAME and spec.is_speculative:
+        await spec.wait_promoted()
 
 def system_for(room):
     meta = meta_mode(room)
@@ -3423,22 +3736,25 @@ def system_for(room):
                      f"of {room.root or 'the connected directory'} -- the "
                      "owner's own guide to what this directory holds and how "
                      "to work in it. Follow them:\n" + ins['text'])
+        if any(t.get("name") == "agy_ask" for t in room.tools):
+            base += "\n\n" + CLAUDE_BRIEF.replace("claude_", "agy_").replace("Claude Code", "Antigravity (agy)")
         if any(t.get("name") == "claude_ask" for t in room.tools):
             base += "\n\n" + CLAUDE_BRIEF
         if any(t.get("name") == "codex_ask" for t in room.tools):
             base += "\n\n" + CLAUDE_BRIEF.replace("claude_", "codex_").replace("Claude Code", "Codex")
     else:
         base = AGENT_SYSTEM + "\n\n" + NO_BRIDGE_BRIEF
+    briefs = [TRAJECTORY_BRIEF] if TRAJECTORY is not None else []
+    briefs += [WEB_BRIEFS[t["name"]]
+               for t in (web_tools() if getattr(room, "web", False) else [])]
+    if spawn_tools(room):
+        briefs.append(SPAWN_BRIEF if meta else SPAWN_TYPED_BRIEF)
+    if code_tools(room):
+        briefs.append(CODE_BRIEF + (" " + CODE_META_TAIL if meta else ""))
     if meta:
-        base += "\n\n" + META_BRIEF
-        if TRAJECTORY is not None:
-            base += " " + TRAJECTORY_BRIEF
-        for t in (web_tools() if getattr(room, "web", False) else []):
-            base += " " + WEB_BRIEFS[t["name"]]
-        if spawn_tools(room):
-            base += " " + SPAWN_BRIEF
-        if code_tools(room):
-            base += " " + CODE_BRIEF
+        base += "\n\n" + " ".join([META_BRIEF] + briefs)
+    elif briefs:
+        base += "\n\n" + " ".join(briefs)
     notes = getattr(room, 'notes', '')
     if notes:
         base += ("\n\nRoom notes, remembered in earlier sessions "
@@ -3455,12 +3771,6 @@ def system_for(room):
             base += f"\n\n### Skill: {sk['name']}\n{sk['text']}"
     return base
 
-# A room's prompt customisation: free instructions plus the skills a client
-# switched on, each a named block of text. Client-owned like the voice tune
-# -- kept in the browser, sent on every connect and every save, the newest
-# sender's picture in force for everyone in the room -- so a voice turn,
-# which runs on the room rather than on a socket, reads the same prompt a
-# typed one does. Bounded so a stray paste cannot fill the context.
 PROMPT_MAX_CHARS = int(os.environ.get('PORTAL_PROMPT_MAX_CHARS', '20000'))
 PROJECT_INSTRUCTIONS_MAX_CHARS = int(os.environ.get('PORTAL_PROJECT_INSTRUCTIONS_MAX_CHARS', '20000'))
 SKILLS_MAX = 32
@@ -3486,11 +3796,6 @@ def set_room_prompt(room, msg):
             break
     room.skills = skills
     room.compact_prompt = field(msg, "compact_prompt")[:PROMPT_MAX_CHARS]
-    # A frame with no number, or a bad one, means the server default; 0 is
-    # a number and switches auto-compaction off. JSON has no infinity but
-    # Python's parser reads 1e999 as one, and int() of that raises
-    # OverflowError -- caught here like any other bad number, not after
-    # the prompt already applied, where it would close the socket.
     tokens = msg.get("compact_tokens")
     try:
         tokens = int(tokens) if tokens is not None and not isinstance(tokens, bool) else None
@@ -3509,10 +3814,6 @@ async def call_bridge_tool(room, block, timeout=60):
         return {"content": "No console bridge connected -- file access unavailable.",
                 "is_error": True}
     if exec_class(block["name"]):
-        # These block at the bridge for up to 60s of human approval before
-        # the command even starts; a 60s ceiling would turn every approved
-        # call into a spurious timeout. An explicit timeout_s stretches the
-        # wait for that one call (bridge-side cap 600s).
         timeout = max(timeout, EXEC_TOOL_TIMEOUT)
         try:
             want = float((block.get("input") or {}).get("timeout_s") or 0)
@@ -3538,11 +3839,61 @@ async def call_bridge_tool(room, block, timeout=60):
         room.pending.pop(block["id"], None)
 
 SENTENCE_END = '.!?\n。！？'
-SENTENCE_TRAIL = '")\']}’”'
+CJK_SENTENCE_END = '。！？'
+SENTENCE_TRAIL = '")\']}’”」』）'
+
+_DOTTED_ABBREV = re.compile(
+    r'(?:^|[^A-Za-z_])(?:(?:[A-Za-z]\.){2,}|(?:ph\.d|m\.sc|b\.sc|d\.phil)\.)$',
+    re.IGNORECASE,
+)
+_SINGLE_INITIAL = re.compile(r'(?:^|[\s(\["\'“‘])[A-Z]\.$')
+_LIST_NUMBER = re.compile(r'(?:^|\n|[:;][ \t]+)[ \t]*[0-9]{1,3}\.$')
+_TRAILING_WORD = re.compile(r'(?:^|[^A-Za-z0-9_])([A-Za-z]+)\.$')
+_ELLIPSIS_CONT_PUNCT = ',;:—–-'
+
+_ABBREV_WORDS = frozenset({
+    'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'mt', 'vs', 'etc',
+    'approx', 'min', 'max', 'fig', 'eq', 'vol', 'rev', 'gen', 'col', 'lt',
+    'sgt', 'capt', 'gov', 'sen', 'rep',
+    'jan', 'feb', 'mar', 'apr', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+    'inc', 'ltd', 'corp', 'ave', 'blvd', 'rd', 'dept', 'est', 'ext', 'misc',
+    'mon', 'tue', 'tues', 'wed', 'thu', 'thurs', 'fri',
+})
+
+_DIGIT_FOLLOWED_ABBREVS = frozenset({'no'})
+
+def _is_non_sentence_period(s, i, j):
+    k = j
+    while k < len(s) and s[k].isspace():
+        k += 1
+    next_ch = s[k] if k < len(s) else ''
+
+    if i > 0 and s[i - 1] == '.':
+        return (not next_ch or next_ch.islower()
+                or ('0' <= next_ch <= '9') or next_ch in _ELLIPSIS_CONT_PUNCT)
+
+    prefix = s[:i + 1]
+    if _DOTTED_ABBREV.search(prefix):
+        return True
+    if _SINGLE_INITIAL.search(prefix):
+        return True
+    if _LIST_NUMBER.search(prefix):
+        return True
+
+    m = _TRAILING_WORD.search(prefix)
+    if m:
+        word = m.group(1).lower()
+        if word in _ABBREV_WORDS:
+            return True
+        if word in _DIGIT_FOLLOWED_ABBREVS and '0' <= next_ch <= '9':
+            return True
+    return False
 
 def sentence_cut(s, min_chars=None):
     """Index just past the first sentence terminator at or beyond min_chars
-    (SPEAK_MIN_CHARS by default) that is followed by whitespace, else 0."""
+    (SPEAK_MIN_CHARS by default) that is followed by whitespace (or a newline
+    / CJK terminator), skipping non-sentence periods such as abbreviations,
+    initials, numbered list markers, and mid-sentence ellipses; else 0."""
     floor = SPEAK_MIN_CHARS if min_chars is None else min_chars
     for i, ch in enumerate(s):
         if ch not in SENTENCE_END:
@@ -3550,8 +3901,19 @@ def sentence_cut(s, min_chars=None):
         j = i + 1
         while j < len(s) and s[j] in SENTENCE_TRAIL:
             j += 1
-        if j >= floor and j < len(s) and (ch == '\n' or s[j].isspace()):
+        if j < floor or j >= len(s):
+            continue
+        if ch == '\n':
             return j
+        if ch in CJK_SENTENCE_END:
+            if s[j] not in CJK_SENTENCE_END:
+                return j
+            continue
+        if not s[j].isspace():
+            continue
+        if ch == '.' and _is_non_sentence_period(s, i, j):
+            continue
+        return j
     return 0
 
 async def queue_speech(room, rest):
@@ -3566,17 +3928,573 @@ async def queue_speech(room, rest):
         room.speak_first = False
         rest = rest[cut:]
 
-async def speak_text(room, text):
-    if room.audio is None or not room.speak_on:
+_NORM_PUNCT = re.compile(r'(?:(?<!\d)[.,!?;:¡¿…]+|[.,!?;:¡¿…]+(?!\d))')
+
+def normalize_transcript(text):
+    """Normalize an ASR transcript for speculative HIT/MISS comparison."""
+    return " ".join(_NORM_PUNCT.sub(" ", str(text).lower()).split())
+
+_SIMPLE_ESCAPES = dict([
+    ('"', '"'), ('\\', '\\'), ('/', '/'),
+    ('b', '\b'), ('f', '\f'), ('n', '\n'), ('r', '\r'), ('t', '\t'),
+])
+_HEX4 = re.compile(r'^[0-9a-fA-F]{4}$')
+
+def _skip_json_ws(s, i):
+    n = len(s)
+    while i < n and s[i] in ' \t\n\r':
+        i += 1
+    return i
+
+def _parse_partial_json_string(s, start):
+    n = len(s)
+    if start >= n or s[start] != '"':
+        return None
+    i = start + 1
+    out = []
+    while i < n:
+        ch = s[i]
+        if ch == '"':
+            return (''.join(out), True, i + 1)
+        if ch != '\\':
+            if ord(ch) < 0x20:
+                return None
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            return (''.join(out), False, i)
+        esc = s[i + 1]
+        if esc == 'u':
+            if i + 6 > n:
+                return (''.join(out), False, i)
+            hx = s[i + 2:i + 6]
+            if not _HEX4.match(hx):
+                return None
+            code = int(hx, 16)
+            if 0xD800 <= code <= 0xDBFF:
+                rem = n - (i + 6)
+                if rem == 0:
+                    return (''.join(out), False, i)
+                if s[i + 6] == '\\':
+                    if rem < 6:
+                        return (''.join(out), False, i)
+                    if s[i + 7] == 'u':
+                        lo_hx = s[i + 8:i + 12]
+                        if not _HEX4.match(lo_hx):
+                            return None
+                        lo = int(lo_hx, 16)
+                        if 0xDC00 <= lo <= 0xDFFF:
+                            out.append(chr(0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00)))
+                            i += 12
+                            continue
+            out.append(chr(code))
+            i += 6
+            continue
+        mapped = _SIMPLE_ESCAPES.get(esc)
+        if mapped is None:
+            return None
+        out.append(mapped)
+        i += 2
+    return (''.join(out), False, i)
+
+def _skip_json_value(s, start):
+    n = len(s)
+    i = _skip_json_ws(s, start)
+    if i >= n:
+        return -1
+    ch = s[i]
+    if ch == '"':
+        parsed = _parse_partial_json_string(s, i)
+        return parsed[2] if parsed and parsed[1] else -1
+    if ch in '{[':
+        depth = 1
+        j = i + 1
+        while j < n and depth > 0:
+            c = s[j]
+            if c == '"':
+                parsed = _parse_partial_json_string(s, j)
+                if not parsed or not parsed[1]:
+                    return -1
+                j = parsed[2]
+                continue
+            if c in '{[':
+                depth += 1
+            elif c in '}]':
+                depth -= 1
+            j += 1
+        return j if depth == 0 else -1
+    j = i
+    while j < n and s[j] not in ' \t\n\r,}]':
+        j += 1
+    return j if j < n else -1
+
+def extract_json_string_field(raw, field='text'):
+    """Incrementally extract top-level JSON string field `field` from partial or
+    complete JSON object text. Returns (value, complete) or None."""
+    if not isinstance(raw, str):
+        return None
+    n = len(raw)
+    i = _skip_json_ws(raw, 0)
+    if i >= n or raw[i] != '{':
+        return None
+    i += 1
+    while True:
+        i = _skip_json_ws(raw, i)
+        if i >= n or raw[i] == '}':
+            return None
+        if raw[i] != '"':
+            return None
+        key = _parse_partial_json_string(raw, i)
+        if not key or not key[1]:
+            return None
+        i = _skip_json_ws(raw, key[2])
+        if i >= n or raw[i] != ':':
+            return None
+        i = _skip_json_ws(raw, i + 1)
+        if i >= n:
+            return None
+        if key[0] == field:
+            if raw[i] != '"':
+                return None
+            val = _parse_partial_json_string(raw, i)
+            return (val[0], val[1]) if val is not None else None
+        after = _skip_json_value(raw, i)
+        if after < 0:
+            return None
+        i = _skip_json_ws(raw, after)
+        if i >= n:
+            return None
+        if raw[i] == ',':
+            i += 1
+            continue
+        return None
+
+class SpeakStream:
+    """One incremental `stream_text` TTS response on room.speak_q (live or speculative)."""
+    def __init__(self, speculative=False):
+        self.speculative = bool(speculative)
+        self.deltas = []
+        self.held_text = ''
+        self.full_text = ''
+        self.ended = False
+        self.committed = False
+        self.commit_sent = False
+        self.cancelled = False
+        self.suppress_cancel = False
+        self.opened = False
+        self.response_id = None
+        self.audio_started = False
+        self.failed_before_audio = False
+        self.recovered = False
+        self._recover_on_end = None
+        self._ev = asyncio.Event()
+
+    def push(self, delta):
+        if not delta or self.ended or self.cancelled:
+            return
+        self.full_text += delta
+        self.deltas.append(delta)
+        self._ev.set()
+
+    def end(self):
+        if self.ended or self.cancelled:
+            return
+        self.ended = True
+        cb = self._recover_on_end
+        self._recover_on_end = None
+        if cb is not None and not self.recovered and self.full_text.strip():
+            self.recovered = True
+            cb(self.full_text)
+        self._ev.set()
+
+    def commit(self):
+        if self.cancelled:
+            return False
+        self.committed = True
+        self._ev.set()
+        return True
+
+    def cancel(self, silent=False):
+        if silent:
+            self.suppress_cancel = True
+        self._recover_on_end = None
+        if self.cancelled:
+            return
+        self.cancelled = True
+        self._ev.set()
+
+    def arm_recover_on_end(self, cb):
+        if self.cancelled or self.recovered:
+            return
+        if self.ended:
+            if self.full_text.strip():
+                self.recovered = True
+                cb(self.full_text)
+            return
+        self._recover_on_end = cb
+
+    def wake(self):
+        self._ev.set()
+
+    async def wait(self, timeout=None):
+        self._ev.clear()
+        if timeout is None:
+            await self._ev.wait()
+            return False
+        try:
+            await asyncio.wait_for(self._ev.wait(), timeout)
+            return False
+        except asyncio.TimeoutError:
+            return True
+
+def _consume_from_list(lines, chunk):
+    if not lines:
+        return False
+    head = lines[0]
+    if head == chunk or head.strip() == chunk.strip():
+        lines.pop(0)
+        return True
+    if head.startswith(chunk):
+        rest = head[len(chunk):]
+        if rest.strip():
+            lines[0] = rest
+        else:
+            lines.pop(0)
+        return True
+    lines.clear()
+    return False
+
+def mark_prepaid(room, line):
+    if not line or not line.strip():
         return
-    rest = await queue_speech(room, text)
-    if rest.strip():
-        await room.speak_q.put(rest)
-        room.speak_first = False
+    spec = getattr(room, '_spec', None)
+    if spec is not None and spec.is_speculative:
+        spec.staged_prepaid.append(line)
+        return
+    real = getattr(room, '_real', room)
+    real.prepaid_lines.append(line)
+
+def consume_prepaid(room, chunk):
+    spec = getattr(room, '_spec', None)
+    if spec is not None and spec.is_speculative:
+        return _consume_from_list(spec.staged_prepaid, chunk)
+    real = getattr(room, '_real', room)
+    return _consume_from_list(real.prepaid_lines, chunk)
+
+def _speech_muted(room):
+    real = getattr(room, '_real', room)
+    return real.speech_muted_gen is not None and real.speech_muted_gen == real.turn_gen
+
+def open_speech_stream(room, speculative=False):
+    real = getattr(room, '_real', room)
+    if real.audio is None or not real.speak_on or not real.stream_text_ok:
+        return None
+    if not speculative and _speech_muted(real):
+        return None
+    real.speak_first = False
+    stream = SpeakStream(speculative=speculative)
+    real.speak_q.put_nowait(stream)
+    return stream
+
+class _EarlySayTap:
+    """Incrementally streams `say` and `end_turn` JSON text deltas to TTS."""
+    SPOKEN_TOOLS = frozenset({'say', 'end_turn'})
+
+    def __init__(self, room, spec=None):
+        self.room = room
+        self.spec = spec
+        self.calls = {}
+        self.said = []
+
+    def on_tool_delta(self, key, name, args):
+        if self.spec is not None and self.spec.is_aborted:
+            return
+        if name not in self.SPOKEN_TOOLS or not isinstance(args, str):
+            return
+        extracted = extract_json_string_field(args, 'text')
+        if extracted is None:
+            return
+        val, complete = extracted
+        cid = str(key)
+        st = self.calls.get(cid)
+        if st is None:
+            st = {'stream': None, 'emitted': 0, 'done': False}
+            self.calls[cid] = st
+        if st['done']:
+            return
+        if st['stream'] is None and val.strip():
+            if complete and already_said(self.said, val):
+                st['done'] = True
+                return
+            is_spec = self.spec is not None and self.spec.is_speculative
+            stream = open_speech_stream(self.room, speculative=is_spec)
+            if stream is not None:
+                st['stream'] = stream
+                if self.spec is not None:
+                    self.spec.add_stream(stream)
+        if st['stream'] is not None:
+            if len(val) > st['emitted']:
+                st['stream'].push(val[st['emitted']:])
+                st['emitted'] = len(val)
+            if complete:
+                st['stream'].end()
+                st['done'] = True
+                if val.strip():
+                    self.said.append(val)
+                    mark_prepaid(self.room, val)
+        elif complete and not st['done']:
+            st['done'] = True
+            if val.strip() and not already_said(self.said, val):
+                real = getattr(self.room, '_real', self.room)
+                if (real.audio is not None and real.speak_on
+                        and not _speech_muted(real)
+                        and (self.spec is None or self.spec.is_promoted)):
+                    real.speak_q.put_nowait(val)
+                    real.speak_first = False
+                    self.said.append(val)
+                    mark_prepaid(self.room, val)
+
+    def finish_open(self, cancel=False):
+        for st in self.calls.values():
+            if st['stream'] is not None and not st['done']:
+                if cancel:
+                    st['stream'].cancel()
+                else:
+                    st['stream'].end()
+                st['done'] = True
+        if cancel:
+            self.calls.clear()
+
+class _SpecRoom:
+    """Proxy over Room that isolates history, compaction and turn identity while speculative."""
+    def __init__(self, real, spec):
+        object.__setattr__(self, '_real', real)
+        object.__setattr__(self, '_spec', spec)
+        staged = [dict(e, content=list(e["content"])) if isinstance(e.get("content"), list) else dict(e)
+                  for e in real.history]
+        object.__setattr__(self, 'history', staged)
+        object.__setattr__(self, 'compact_tokens', 0)
+        object.__setattr__(self, 'speak_first', True)
+        object.__setattr__(self, 'meta_turn', False)
+        object.__setattr__(self, 'turn_gen', real.turn_gen + 1000000)
+        object.__setattr__(self, 'speech_muted_gen', None)
+        object.__setattr__(self, 'turn_abort', None)
+        object.__setattr__(self, 'turn_task', None)
+        object.__setattr__(self, 'last_activity', real.last_activity)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, '_real'), name)
+
+    def __setattr__(self, name, value):
+        local = {'history', 'compact_tokens', 'speak_first', 'meta_turn',
+                 'turn_gen', 'speech_muted_gen', 'turn_abort', 'turn_task', 'last_activity'}
+        spec = object.__getattribute__(self, '_spec')
+        if name in local and spec.is_speculative:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, '_real'), name, value)
+
+class SpeculativeTurn:
+    """Side-effect-free speculative pre-turn state machine."""
+    def __init__(self, real_room, candidate):
+        self.real_room = real_room
+        self.candidate = candidate
+        self.normalized = normalize_transcript(candidate)
+        self.state = 'speculative'
+        self.streams = []
+        self.staged_frames = []
+        self.staged_records = []
+        self.staged_prepaid = []
+        self.pending_live_speech = []
+        self.spec_room = _SpecRoom(real_room, self)
+        self.task = None
+        self.abort_ctl = None
+        self._ev = asyncio.Event()
+        self._flush_lock = asyncio.Lock()
+
+    @property
+    def is_speculative(self):
+        return self.state == 'speculative'
+
+    @property
+    def is_promoted(self):
+        return self.state == 'promoted'
+
+    @property
+    def is_aborted(self):
+        return self.state == 'aborted'
+
+    def matches(self, final_text):
+        n = normalize_transcript(final_text)
+        return bool(n) and n == self.normalized
+
+    def add_stream(self, stream):
+        if self.state == 'aborted':
+            stream.cancel()
+        elif self.state == 'promoted':
+            stream.commit()
+        else:
+            self.streams.append(stream)
+
+    async def wait_promoted(self):
+        if self.state == 'promoted':
+            return True
+        if self.state == 'aborted':
+            return False
+        await self._ev.wait()
+        return self.state == 'promoted'
+
+    async def flush_frames(self):
+        async with self._flush_lock:
+            while self.staged_frames:
+                obj, exclude = self.staged_frames.pop(0)
+                await _send_room_broadcast(self.real_room, obj, exclude=exclude)
+
+    def _enqueue_live(self, text):
+        if (text and text.strip() and self.real_room.audio is not None
+                and self.real_room.speak_on and not _speech_muted(self.real_room)):
+            self.real_room.speak_q.put_nowait(text)
+            self.real_room.speak_first = False
+
+    def promote(self, final_text):
+        if self.state != 'speculative':
+            return False
+        self.state = 'promoted'
+        self.real_room.speech_muted_gen = None
+        if self.staged_prepaid:
+            self.real_room.prepaid_lines.extend(self.staged_prepaid)
+            self.staged_prepaid.clear()
+        for s in self.streams:
+            if s.failed_before_audio and not s.recovered:
+                if s.ended and s.full_text.strip():
+                    s.recovered = True
+                    self._enqueue_live(s.full_text)
+                elif not s.ended:
+                    s.arm_recover_on_end(self._enqueue_live)
+            else:
+                s.commit()
+        if self.pending_live_speech:
+            deferred = list(self.pending_live_speech)
+            self.pending_live_speech.clear()
+            for line in deferred:
+                self._enqueue_live(line)
+        staged = object.__getattribute__(self.spec_room, 'history')
+        if final_text and final_text != self.candidate:
+            for entry in reversed(staged):
+                if entry.get('role') == 'user' and entry.get('content') == self.candidate:
+                    entry['content'] = final_text
+                    break
+            for idx, (obj, exc) in enumerate(self.staged_frames):
+                if obj.get('t') == TURN_USER_FRAME and obj.get('text') == self.candidate:
+                    self.staged_frames[idx] = ({**obj, 'text': final_text}, exc)
+                    break
+        self.real_room.history[:] = staged
+        object.__setattr__(self.spec_room, 'history', self.real_room.history)
+        self.real_room.turn_gen += 1
+        object.__setattr__(self.spec_room, 'turn_gen', self.real_room.turn_gen)
+        if self.abort_ctl is not None:
+            self.real_room.turn_abort = self.abort_ctl
+        if self.task is not None and not self.task.done():
+            self.real_room.turn_task = self.task
+        self.real_room.meta_turn = object.__getattribute__(self.spec_room, 'meta_turn')
+        records = list(self.staged_records)
+        self.staged_records.clear()
+        for kind, role, text, tag in records:
+            spawn(record_event(self.real_room, kind, role, text, tag))
+        spawn(self.flush_frames())
+        self._ev.set()
+        return True
+
+    def abort(self, silent=False):
+        if self.state != 'speculative':
+            return
+        self.state = 'aborted'
+        for s in self.streams:
+            s.cancel(silent=silent)
+        self.staged_frames.clear()
+        self.staged_records.clear()
+        self.staged_prepaid.clear()
+        self.pending_live_speech.clear()
+        if self.abort_ctl is not None:
+            self.abort_ctl.fire()
+        if self.task is not None and not self.task.done() and self.task is not asyncio.current_task():
+            self.task.cancel()
+        self._ev.set()
+
+def abort_speculative_turn(room, silent=False):
+    real = getattr(room, '_real', room)
+    spec = real.speculative
+    if spec is not None and spec.is_speculative:
+        spec.abort(silent=silent)
+        if real.speculative is spec:
+            real.speculative = None
+
+def start_speculative_turn(room, text):
+    real = getattr(room, '_real', room)
+    if not real.auto or real.parked is not None or not normalize_transcript(text):
+        return
+    replaced = False
+    if real.speculative is not None:
+        if real.speculative.is_speculative and real.speculative.matches(text):
+            return
+        if real.speculative.is_speculative:
+            abort_speculative_turn(real)
+            replaced = True
+        else:
+            return
+    if not replaced and real.turn_lock.locked():
+        return
+    spec = SpeculativeTurn(real, text)
+    real.speculative = spec
+    spec.task = spawn(agent_turn(spec.spec_room, text, speculative=spec))
+
+def resolve_speculative_turn(room, final_text):
+    real = getattr(room, '_real', room)
+    spec = real.speculative
+    if spec is None or not spec.is_speculative:
+        return False
+    if not spec.matches(final_text):
+        abort_speculative_turn(real)
+        return False
+    return spec.promote(final_text)
+
+async def speak_text(room, text):
+    real = getattr(room, '_real', room)
+    if real.audio is None or not real.speak_on:
+        return
+    spec = getattr(room, '_spec', None)
+    if spec is not None:
+        if spec.is_aborted:
+            return
+        if spec.is_speculative:
+            if consume_prepaid(room, text):
+                return
+            if text.strip():
+                stream = open_speech_stream(real, speculative=True)
+                if stream is not None:
+                    spec.add_stream(stream)
+                    stream.push(text)
+                    stream.end()
+                else:
+                    spec.pending_live_speech.append(text)
+            return
+    if _speech_muted(real):
+        return
+    if consume_prepaid(room, text):
+        return
+    if text.strip():
+        await real.speak_q.put(text)
+        real.speak_first = False
 
 async def say_line(room, line, said):
     """One spoken line of a meta turn: shown, voiced, remembered, recorded."""
+    abort_ctl = getattr(room, 'turn_abort', None)
+    if abort_ctl is not None and abort_ctl.is_set():
+        raise Aborted()
     await room_broadcast(room, {"t": "say", "text": line})
+    if abort_ctl is not None and abort_ctl.is_set():
+        raise Aborted()
     await speak_text(room, line)
     said.append(line)
     await record_event(room, 'say', 'assistant', line)
@@ -3589,6 +4507,21 @@ def already_said(said, line):
     key = " ".join(str(line).split())
     return bool(key) and any(" ".join(s.split()) == key for s in said)
 
+def restates(said, line):
+    """Whether a line says again, in other words, what the turn already
+    spoke: half the words of the shorter of the two are shared. Only asked
+    while nothing was learned since that line, so a result is never lost."""
+    def words(s):
+        return {w.rstrip(".'-") for w in re.findall(r"[a-z0-9][a-z0-9.'-]*",
+                                                    str(s).lower())}
+    new = words(line)
+    for s in said:
+        old = words(s)
+        small = min(len(new), len(old))
+        if small >= 4 and 2 * len(new & old) >= small:
+            return True
+    return False
+
 async def emit_delta(room, piece, buf, gen=None):
     """Serialized so the fragments reach clients in generation order. gen is
     the turn that scheduled the fragment: one from a turn already cut off
@@ -3596,25 +4529,36 @@ async def emit_delta(room, piece, buf, gen=None):
     if gen is not None and gen != room.turn_gen:
         return
     async with room.delta_lock:
+        if gen is not None and gen != room.turn_gen:
+            return
         await room_broadcast(room, {"t": "chat_delta", "text": piece})
-        # In a meta turn the streamed text is a working log; only what the
-        # model routes through say may reach the speaker.
-        if room.audio is None or not room.speak_on or room.meta_turn:
+        if gen is not None and gen != room.turn_gen:
+            return
+        if room.audio is None or not room.speak_on or room.meta_turn or _speech_muted(room):
             return
         buf.append(piece)
         rest = "".join(buf)
         del buf[:]
         buf.append(await queue_speech(room, rest))
 
-async def emit_tool_delta(room, key, name, args, gen=None):
+async def emit_tool_delta(room, key, name, args, gen=None, early_tap=None):
     """One in-flight tool call as the model writes it: the full accumulated
     argument text so far, so a client simply replaces what it shows. The id
     lets a client pair frames per call when one message carries two calls to
     the same tool. Serialized with the text deltas so frames land in
     generation order."""
-    if gen is not None and gen != room.turn_gen:
+    spec = getattr(room, '_spec', None)
+    if spec is not None and spec.is_aborted:
+        return
+    if gen is not None and gen != room.turn_gen and not (spec is not None and spec.is_promoted):
         return
     async with room.delta_lock:
+        if spec is not None and spec.is_aborted:
+            return
+        if gen is not None and gen != room.turn_gen and not (spec is not None and spec.is_promoted):
+            return
+        if early_tap is not None:
+            early_tap.on_tool_delta(key, name, args)
         await room_broadcast(room, {"t": "tool_delta", "id": str(key),
                                     "name": name, "args": args})
 
@@ -3630,9 +4574,6 @@ async def emit_think(room, key, piece, gen=None):
         await room_broadcast(room, {"t": "think_delta", "id": str(key),
                                     "text": piece})
 
-# The one-line preview is what the fold shows; the full text (bounded, so a
-# runaway read_file cannot flood every client) rides the same frame for the
-# click-open detail -- no second round-trip, no new lane.
 TOOL_TEXT_CHARS = int(os.environ.get('PORTAL_TOOL_TEXT_CHARS', '8000'))
 
 async def emit_tool_result(room, key, name, ok, content, agent=None):
@@ -3648,13 +4589,9 @@ async def emit_tool_result(room, key, name, ok, content, agent=None):
         frame["agent"] = agent
     await room_broadcast(room, frame)
 
-# How often one tool call's accumulating arguments go out as tool_delta
-# frames. The first fragment and the completed document always go; between
-# them the frames are coalesced, since a long grep pattern arriving five
-# tokens at a time is not worth five broadcasts.
 TOOL_DELTA_EVERY = float(os.environ.get('PORTAL_TOOL_DELTA_EVERY', '0.15'))
 
-async def flush_delta(room, buf, pending):
+async def flush_delta(room, buf, pending, gen=None):
     """The executor thread only schedules its deltas, so a turn that is about to
     claim the buffer must first wait for the ones already dispatched: otherwise
     chat_final overtakes them and the fragments land after the whole reply."""
@@ -3668,8 +4605,13 @@ async def flush_delta(room, buf, pending):
     async with room.delta_lock:
         rest = "".join(buf)
         del buf[:]
+        if gen is not None and gen != room.turn_gen:
+            return
+        abort_ctl = getattr(room, 'turn_abort', None)
+        if abort_ctl is not None and abort_ctl.is_set():
+            return
         if (rest.strip() and room.audio is not None and room.speak_on
-                and not room.meta_turn):
+                and not room.meta_turn and not _speech_muted(room)):
             await room.speak_q.put(rest)
             room.speak_first = False
 
@@ -3685,9 +4627,6 @@ def nudge(history, text):
     else:
         history.append({"role": "user", "content": text})
 
-# Portal-local fields on a history entry: the replay tag a final stamps on
-# it and the thought it recorded for the reader. The real Anthropic API
-# refuses unknown message fields, so both stay off the wire.
 LOCAL_FIELDS = ("tag", "thought", "summary", "void", "usage")
 IMAGE_BLOCKS = ("image", "image_url")
 THINK_BLOCKS = ("thinking", "redacted_thinking")
@@ -3822,8 +4761,6 @@ async def discard_delta(room, buf, pending):
             pass
     async with room.delta_lock:
         del buf[:]
-        # A meta turn keeps its deltas off the queue, so what waits there is
-        # say audio already committed to history -- a retry must not drop it.
         if room.meta_turn:
             return
         while not room.speak_q.empty():
@@ -3862,12 +4799,6 @@ async def call_agent(room, backend, system, tools, agent, on_delta, force,
             starting = warming(e)
             warn('AGENT', f"{room.name}: "
                  + ("warming" if starting else f"attempt {attempt + 1}") + f": {e}")
-            # A server that has not finished starting has not failed, and it
-            # must not spend the retries meant for a reply that died
-            # mid-sentence: three of those are gone in seconds, where a model
-            # server takes minutes to load. It waits on its own budget and
-            # says so, once per poll, so the reader sees why nothing is
-            # happening instead of watching an empty turn.
             if starting:
                 now = loop.time()
                 if warm_until is None:
@@ -3888,23 +4819,20 @@ async def call_agent(room, backend, system, tools, agent, on_delta, force,
             continue
         resp["traj_tag"] = traj_tag
         if resp.get("usage") is not None:
-            # The successful attempt's wall time, prefill included: the
-            # client shows output tokens per second of it on the pill.
             resp["usage"]["secs"] = round(loop.time() - started, 3)
             resp["assistant"]["usage"] = resp["usage"]
-        # The thought rides its history entry as portal-local state, so a
-        # replay can show it after the wire has stopped carrying it.
         if resp.get("thinking"):
             resp["assistant"]["thought"] = resp["thinking"]
+        abort_ctl = getattr(room, 'turn_abort', None)
+        if abort_ctl is not None and abort_ctl.is_set():
+            raise Aborted()
         if on_delta:
             await flush_delta(room, buf, pending)
-        # Close this generation before its tools run. Counts belong to this
-        # model call, not to the sum of all calls in the turn.
+        if abort_ctl is not None and abort_ctl.is_set():
+            raise Aborted()
         await room_broadcast(room, {"t": "chat_call",
             "text": unwrap_say(resp.get("text") or ""), "usage": resp.get("usage")})
         if on_think is None and resp.get("thinking"):
-            # Streaming off: there were no fragments, so the whole thought
-            # goes out at once as this call's single block.
             await emit_think(room, id(resp), resp["thinking"])
         return resp
 
@@ -3928,20 +4856,28 @@ async def send_feedback(room, agent, tag, label):
     await room_broadcast(room, {"t": "feedback_ack",
                                 "tag": tag, "label": label})
 
-
 async def record_event(room, kind, role, text, tag=None):
     """One trajectory append, spawned rather than awaited: the turn never
     waits on the store. Order still holds -- spawned tasks take their first
     step in creation order, and the store's single worker thread runs the
     submissions in that order. A write failure is logged, never a turn's."""
+    spec = getattr(room, '_spec', None)
+    real = getattr(room, '_real', room)
+    if spec is not None:
+        if spec.is_speculative:
+            if text:
+                spec.staged_records.append((kind, role, text, tag))
+            return
+        if spec.is_aborted:
+            return
     if TRAJECTORY is None or not text:
         return
 
     async def write():
         try:
-            await TRAJECTORY.record(room.name, kind, role, text, tag)
+            await TRAJECTORY.record(real.name, kind, role, text, tag)
         except Exception as e:
-            warn('TRAJ', f"{room.name}: {kind}: {e}")
+            warn('TRAJ', f"{real.name}: {kind}: {e}")
     spawn(write())
 
 async def refresh_notes(room):
@@ -4039,16 +4975,9 @@ def replace_summary(room, summary):
 
 HISTORY_KEEP = 40
 
-# Compaction the server runs itself, as against the compact tool the model
-# calls: automatically, once the history behind a new message outgrows the
-# room's character budget (a proxy for tokens that needs no tokenizer), and
-# on demand from the page. Both write the summary with one plain model call
-# over a text transcript of the old messages -- never over the messages
-# themselves, whose tool rounds and images would have to be re-validated --
-# under the room's compression prompt, then hand it to compact_history.
-COMPACT_TOKENS = int(os.environ.get('PORTAL_COMPACT_TOKENS', '40000'))
+COMPACT_TOKENS = int(os.environ.get('PORTAL_COMPACT_TOKENS', '400000'))
 COMPACT_KEEP = 6
-COMPACT_TRANSCRIPT_MAX = 300000
+COMPACT_TRANSCRIPT_MAX = 1600000
 COMPACT_PROMPT = os.environ.get('PORTAL_COMPACT_PROMPT', (
     "You compress conversations. Write a summary of the transcript a "
     "colleague could pick the conversation up from: what the user wants, "
@@ -4056,15 +4985,11 @@ COMPACT_PROMPT = os.environ.get('PORTAL_COMPACT_PROMPT', (
     "were established, what was tried and failed, and what is still open. "
     "Dense prose or short bullets, under 400 words. Output only the summary."))
 
-# Tokens are counted, not estimated, when the server has the tokencount CLI
-# (PORTAL_TOKENCOUNT, or one on PATH): every tokenizer table is compiled into
-# that one binary, it boots in a millisecond, and one process counts every
-# text handed to it. Without it, four characters make a token.
 TOKENCOUNT = os.environ.get('PORTAL_TOKENCOUNT') or shutil.which('tokencount') or ''
 
 def token_model():
     return os.environ.get('PORTAL_TOKEN_MODEL') or (
-        'claude' if AGENT_API == 'anthropic' else 'openai')
+        'claude' if AGENT_API == 'anthropic' else 'qwen4')
 
 def count_tokens(texts):
     """One count per text, and the tokenizer's name -- None when the counts
@@ -4079,9 +5004,6 @@ def count_tokens(texts):
             for i, t in enumerate(texts):
                 path = os.path.join(d, f"{i}.txt")
                 with open(path, 'w') as f:
-                    # The CLI treats a file with a NUL in it as binary and
-                    # skips it -- a tool result that read one must not cost
-                    # the count. NULs carry no tokens worth counting.
                     f.write(t.replace('\0', ''))
                 paths.append(path)
             out = subprocess.run([TOKENCOUNT, '-m', model, *paths],
@@ -4094,8 +5016,6 @@ def count_tokens(texts):
                 found[parts[1].strip()] = int(parts[0])
             elif len(parts) == 1 and len(paths) == 1:
                 found[paths[0]] = int(parts[0])
-        # A path the CLI still skipped falls back to its own estimate,
-        # never the whole batch's.
         return [found.get(path, est)
                 for path, est in zip(paths, estimate)], model
     except Exception as e:
@@ -4110,10 +5030,6 @@ def transcript(history):
     for m in history:
         if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
             continue
-        # A user entry keeps its packed file blocks: visible_text trades
-        # them for the "(1 file: ...)" label the log shows, but the summary
-        # is written from this text and the fold's download serves it, so a
-        # collapsed file would vanish from both.
         text = user_text_of(m) if m["role"] == "user" else visible_text(m)
         if text:
             lines.append(f"{m['role']}: {text}")
@@ -4156,9 +5072,6 @@ async def compact_room(room, agent, boundary, why, keep=COMPACT_KEEP):
         return 0
     before = await asyncio.to_thread(context_total, room)
     if why == 'auto':
-        # A compaction that cannot bring the room under budget -- the
-        # prompt, tools and skills alone outgrow it -- would repeat on
-        # every turn, a summary call each time. Said once, then skipped.
         after = await asyncio.to_thread(context_total, room, preview)
         if after > room.compact_tokens:
             if not room.compact_stuck:
@@ -4174,8 +5087,6 @@ async def compact_room(room, agent, boundary, why, keep=COMPACT_KEEP):
     dropped = compact_history(room, summary, keep, boundary)
     await record_event(room, 'compact', why, summary)
     await refresh_notes(room)
-    # compact:true tells the redraw apart from a rewind or clear: nothing
-    # was discarded, so a reply still being spoken keeps draining.
     await room_broadcast(room, {
         "t": "history", "items": await attach_feedback(
             room, visible_history(room.history)),
@@ -4227,6 +5138,7 @@ def abort_turn(room):
     whether there was one. The generation bump drops fragments the executor
     thread still schedules; fire() closes its upstream socket; cancel()
     unwinds the coroutine, which closes the bubble with chat_cut."""
+    abort_speculative_turn(room)
     task = room.turn_task
     if task is None or task.done():
         return False
@@ -4370,25 +5282,29 @@ async def record_route(room, task, actual, cut, applied=False, mode=None):
              "applied": applied}))
 
 async def agent_turn(room, text, agent=None, images=None, capture=None,
-                     answer=True, origin=None):
+                     answer=True, origin=None, speculative=None):
     """One user turn: LLM call, tool loop via the bridge, final text.
 
     text=None answers what is already recorded without adding a message --
     the brain button, which asks for a reply to a turn that was only logged.
     answer=False is the other half: record the message and stop, which is what
     a send with auto-answer off does."""
+    if speculative is None:
+        abort_speculative_turn(room)
     async def settle(tu, content, err, name=None):
+        if tu["name"] not in ("say", "end_turn"):
+            answered[0] = False
+            answered[1] = True
         results.append((tu["id"], content, err))
         await emit_tool_result(room, tu["id"], name or tu["name"], not err, content)
 
+    answered = [False, False]
     agent = dict(agent or default_agent_config())
     loop = asyncio.get_running_loop()
     backend = BACKENDS.get(agent["api"], AGENT_BACKEND)
     buf = []
     pending = []
     images = images or []
-    # Captures parked ahead of a spoken question ride the next turn that
-    # carries a message; an answer-only turn (text=None) leaves them waiting.
     if room.parked is not None and text is not None:
         parked, room.parked = room.parked, None
         images = list(parked["images"]) + images
@@ -4396,15 +5312,10 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
             text = f'{parked["text"]}\n\n{text}' if text else parked["text"]
         capture = capture or parked["capture"]
     if images and (capture or CAPTURE_MODE_DEFAULT) == 'ocr':
-        # OCR is one blocking upstream call per capture, so it runs off the
-        # loop and folds into the prompt as text -- there is nothing left for
-        # the backend to render as an image part.
         read = await loop.run_in_executor(None, ocr_captures, images)
         text = f"{text}\n\n{read}" if text else read
         images = []
     if images:
-        # Only captures that ride natively stay re-readable by the ocr tool,
-        # most recent last.
         room.recent_images.extend(images)
         del room.recent_images[:-RECENT_IMAGES_MAX]
 
@@ -4417,26 +5328,31 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
             asyncio.run_coroutine_threadsafe(emit_delta(room, piece, buf, gen[0]), loop))
 
     tool_seen = {}
+    early_tap = [None]
 
     def push_tool(key, name, args, done):
         """Coalesce one call's argument fragments: the opening fragment and
         the completed document always broadcast, growth in between at most
-        every TOOL_DELTA_EVERY seconds. Keyed per call, not per tool name,
-        so two same-name calls in one message stream independently."""
+        every TOOL_DELTA_EVERY seconds (capped at 30 ms for say/end_turn).
+        Keyed per call, not per tool name, so two same-name calls in one
+        message stream independently."""
         seen = tool_seen.setdefault(key, [0.0, -1])
         if len(args) <= seen[1]:
             return
         now = time.monotonic()
-        if not done and seen[1] >= 0 and now - seen[0] < TOOL_DELTA_EVERY:
+        every = min(TOOL_DELTA_EVERY, 0.03) if name in ('say', 'end_turn') else TOOL_DELTA_EVERY
+        if not done and seen[1] >= 0 and now - seen[0] < every:
             return
         seen[0], seen[1] = now, len(args)
         pending.append(asyncio.run_coroutine_threadsafe(
-            emit_tool_delta(room, key, name, args, gen[0]), loop))
+            emit_tool_delta(room, key, name, args, gen[0], early_tap[0]), loop))
 
-    # call_agent resets this before every attempt: a retried attempt
-    # regenerates its calls from scratch, so the guard must not carry the
-    # dead attempt's lengths into the new stream.
-    push_tool.reset = tool_seen.clear
+    def _reset_tools():
+        tool_seen.clear()
+        if early_tap[0] is not None:
+            loop.call_soon_threadsafe(early_tap[0].finish_open, True)
+
+    push_tool.reset = _reset_tools
 
     def push_think(key, piece):
         pending.append(asyncio.run_coroutine_threadsafe(
@@ -4444,27 +5360,28 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
 
     on_delta = push_delta if AGENT_STREAM else None
     on_tool = push_tool if AGENT_STREAM else None
-    # Not gated on the thinking setting: an Anthropic host only produces
-    # these once asked, but an OpenAI-shaped reasoning model sends them
-    # unasked, and dropping those would hide reasoning the reader has
-    # already paid for.
     on_think = push_think if AGENT_STREAM else None
     think = bool(agent.get("think"))
     async with room.turn_lock:
-        # This turn's identity for barge-in: abort_turn cancels the task,
-        # fires the abort into the upstream socket and bumps the
-        # generation so fragments still in flight are dropped.
+        if speculative is not None and speculative.is_aborted:
+            real = getattr(room, '_real', room)
+            if real.speculative is speculative:
+                real.speculative = None
+            return
         room.turn_gen += 1
+        room.speech_muted_gen = None
         gen[0] = room.turn_gen
-        room.turn_abort = TurnAbort()
+        turn_abort = TurnAbort()
+        room.turn_abort = turn_abort
         room.turn_task = asyncio.current_task()
+        if speculative is not None:
+            speculative.abort_ctl = turn_abort
+            speculative.task = asyncio.current_task()
         room.speak_first = True
+        if meta_mode(room) and (EARLY_SAY or speculative is not None):
+            early_tap[0] = _EarlySayTap(room, spec=speculative)
         content = backend.user_content(text, images) if text is not None else None
         last = room.history[-1] if room.history else None
-        # A meta end_turn leaves an Anthropic history on its tool_result user
-        # message, and a rewind can leave it on a plain user message; roles
-        # alternate on that shape, so the next turn folds into the trailing
-        # user message (as nudge does) instead of opening a second user turn.
         if content is None:
             pass
         elif isinstance(last, dict) and last.get("role") == "user":
@@ -4482,23 +5399,15 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
         if content is not None:
             trim_history(room)
             await record_event(room, 'turn', 'user', text)
-            # Every other client in the room draws the message from this
-            # frame; the sending socket already drew its own.
             await room_broadcast(room, {"t": "chat_user", "text": text,
                                         "images": [data_url(mt, raw)
                                                    for mt, raw in images]},
                                  exclude=origin)
         if not answer:
-            # Auto-answer is off: the message is on the record and the history
-            # is ready for a turn, but nothing runs until a reader asks.
             return
-        # The compaction boundary: everything from this turn's user message
-        # on must survive a compact call verbatim.
         turn_user_at = len(room.history) - 1
         if room.compact_tokens and await asyncio.to_thread(
                 context_total, room, room.history[:turn_user_at]) > room.compact_tokens:
-            # Failure costs nothing but the compaction: the turn runs on
-            # the long history rather than not at all.
             try:
                 turn_user_at -= await compact_room(room, agent, turn_user_at, 'auto')
             except Exception as e:
@@ -4506,6 +5415,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
         await room_broadcast(room, {"t": "chat_start"})
         meta = meta_mode(room)
         said = []
+        bridge_seen = {}
         log = []
         turn_results = []
         empty_ends = 0
@@ -4551,30 +5461,12 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
             force_code_retry = False
             protocol_retries = 0
             for step in range(META_STEPS if meta else AGENT_TOOL_STEPS):
-                # A model that picks tools on its own says it will read the
-                # folder and then does not: laguna-xs narrates under
-                # tool_choice auto and calls perfectly when required. So the
-                # opening step of a folder turn is forced, and every step
-                # after it is free -- otherwise the turn could never end in
-                # an answer, only in more tool calls. The force only applies
-                # when the bridge carries file tools: an exec-only bridge
-                # (shell/tmux/claude/agent, every call ask-gated at the
-                # console) must not compel an arbitrary command on every
-                # turn --
-                # "hello" would trigger a shell call that blocks a minute
-                # waiting for a human to deny it.
-                # Required mode can suppress upstream reasoning. Use it for
-                # protocol/loop recovery only; leave ordinary coding steps auto.
-                # A silent end_turn forces say on the next call, so the
-                # answer reaches the user instead of another end_turn.
                 force = 'say' if force_say else (
                     route_tool if step == 0 and route_tool else
                     (fs_bridge and step == 0 and route_pick != ROUTER_NONE) or (code_work and
                      (force_code_retry or repeated_code_read)))
                 force_code_retry = force_say = False
                 elide_turn_results(turn_results)
-                # A repeated unchanged read is a stalled decision. For one
-                # round, offer search/edit/finish instead of the same read.
                 step_offered = ([t for t in offered if t['name'] == route_tool]
                                 if step == 0 and route_tool else
                                 [t for t in offered if t['name'] != 'code_read']
@@ -4590,6 +5482,8 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                                        and isinstance(backend,
                                                                       AnthropicBackend)),
                                         coding=code_started)
+                if early_tap[0] is not None:
+                    early_tap[0].finish_open(False)
                 room.history.append(resp["assistant"])
                 if first_tool is None:
                     first_tool = next((tu["name"] for tu in resp["tool_uses"]
@@ -4600,8 +5494,6 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                 stats["tool_calls"] += len(resp["tool_uses"])
                 stats["reply"] = len(resp["text"] or "")
                 if resp.get("usage"):
-                    # The latest call's input count is the measured context;
-                    # output adds up across the turn's steps.
                     usage = {"in": resp["usage"]["in"],
                              "cached": resp["usage"].get("cached", 0),
                              "out": (usage or {}).get("out", 0) + resp["usage"]["out"],
@@ -4631,8 +5523,6 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                             "diagnostic": protocol_diagnostic(resp, step_tools)})
                         continue
                     if broken_protocol:
-                        # Leaked markup must not seed the next turn: the
-                        # reader saw it, the model never will again.
                         rejected.append({"step": step, "assistant": resp["assistant"],
                                          "msgs": [], "ids": set(), "void": True})
                         retire_rejected(rejected)
@@ -4640,7 +5530,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         error = ("the model kept returning tool-call markup instead of a tool call"
                                  if resp["text"] else
                                  "the model kept returning an invalid code action"
-                                 if diagnostic['submission'] else
+                                 if diagnostic['submission'].strip() else
                                  "the model returned an empty message" + (
                                 " -- it generated tokens but the upstream parsed them as "
                                 "neither text nor a tool call, which is what a model "
@@ -4651,11 +5541,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         await finish(room, stats, usage, {"t": "chat_err", "e": error,
                             "diagnostic": diagnostic})
                         return
-                    # A say call leaked as text (a tool-free call's habit)
-                    # is the reply, not markup to read aloud.
                     resp["text"] = unwrap_say(resp["text"])
-                    # A meta stream keeps its deltas off the speak queue, so
-                    # a model that stops in plain text is voiced here -- once.
                     if meta or not on_delta:
                         await speak_text(room, resp["text"])
                     stamp_replay_tag(resp)
@@ -4668,25 +5554,19 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                 if resp["text"]:
                     log.append(resp["text"])
                 results = []
+                ran = set()
+                answered[1] = False
                 tiny = set()
                 invalid = set()
                 ended = False
                 for tu in resp["tool_uses"]:
                     if ended:
-                        # end_turn closed the round: a call the model
-                        # stacked after it in the same message never runs.
-                        # Its result still lands, since the history needs
-                        # one per call, and says why.
                         why = "not run: end_turn already closed this turn"
                         tiny.add(tu["id"])
                         await settle(tu, why, True, tu["name"] or "?")
                         continue
                     err = tu.get("error")
                     if err:
-                        # Arguments that were not JSON never reach a tool:
-                        # the model is told exactly what it sent and the
-                        # client sees the same failure, so nobody is left
-                        # inferring what happened from the next sentence.
                         await settle(tu, err, True, tu["name"] or "?")
                         continue
                     problem = (f"{tu['name']} is not a tool offered in this turn"
@@ -4698,23 +5578,34 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         invalid.add(tu["id"])
                         await settle(tu, problem, True)
                         continue
+                    call = (tu["name"], json.dumps(tu.get("input"), sort_keys=True,
+                                                   default=str))
+                    if tu["name"] not in ("say", "end_turn"):
+                        if call in ran:
+                            tiny.add(tu["id"])
+                            await settle(tu, "not run again: the same call is "
+                                         "earlier in this message, and its "
+                                         "result answers both", False)
+                            continue
+                        ran.add(call)
                     if meta and tu["name"] == "say":
                         line = str((tu.get("input") or {}).get("text") or "")
                         tiny.add(tu["id"])
-                        if already_said(said, line):
+                        if already_said(said, line) or (
+                                answered[0] and restates(said, line)):
                             await settle(tu, "already said this turn", False)
                             continue
                         await say_line(room, line, said)
+                        answered[0] = not answered[1]
                         results.append((tu["id"], "spoken", False))
                         await emit_tool_result(room, tu["id"], "say", True,
                                                line)
                         continue
                     if meta and tu["name"] == "end_turn":
                         tiny.add(tu["id"])
-                        # A closing line inside the call is a say: the
-                        # answer and its end need not cost two rounds.
                         line = str((tu.get("input") or {}).get("text") or "").strip()
-                        repeat = already_said(said, line)
+                        repeat = already_said(said, line) or (
+                            answered[0] and restates(said, line))
                         if line and not repeat:
                             await say_line(room, line, said)
                         reached = said or log or any(
@@ -4728,13 +5619,16 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                    "text.")
                             await settle(tu, why, True)
                             continue
-                        results.append((tu["id"], "ended", False))
+                        results.append((tu["id"], "already said, ended" if repeat
+                                        else "ended", False))
                         ended = True
                         await emit_tool_result(room, tu["id"], "end_turn",
                                                True, "already said, ended" if repeat
                                                else "spoken, ended" if line else "ended")
                         continue
-                    if meta and tu["name"] == "spawn_agents":
+                    if speculative is not None and not await speculative.wait_promoted():
+                        raise Aborted()
+                    if tu["name"] == "spawn_agents":
                         inp = tu.get("input")
                         content, is_err = await spawn_agents(
                             room, agent, backend,
@@ -4768,8 +5662,6 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 room.tts_voice = voice
                             await apply_voice_settings(room)
                             await room_broadcast(room, tuned_frame(room))
-                        # With no input nothing changes: the result simply
-                        # reports the current settings.
                         line = (f"rate {room.tts_rate}, voice "
                                 f"{room.tts_voice or 'default'}")
                         await settle(tu, line, False)
@@ -4798,9 +5690,6 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                     "threshold is 0-1")
                             await settle(tu, line, True)
                             continue
-                        # Merge, as the user tune path does for voice and
-                        # rate: a key this call does not carry keeps its
-                        # current value.
                         room.turn.update(got)
                         await apply_voice_settings(room)
                         await room_broadcast(room, tuned_frame(room))
@@ -4822,10 +5711,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                         tiny.add(tu["id"])
                         await settle(tu, "chimed", False)
                         continue
-                    if meta and UPSTREAM_HOSTS and tu["name"] == "ocr":
-                        # Blocking upstream reads run off the loop, as the
-                        # web tools do. Never tiny: OCR text can be pages,
-                        # so history elision must be able to reach it.
+                    if UPSTREAM_HOSTS and tu["name"] == "ocr":
                         inp = tu.get("input")
                         inp = inp if isinstance(inp, dict) else {}
                         held = list(room.recent_images)
@@ -4855,7 +5741,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 content, is_err = str(e), True
                         await settle(tu, content, is_err)
                         continue
-                    if (meta and TRAJECTORY is not None
+                    if (TRAJECTORY is not None
                             and tu["name"] == "remember"):
                         note = str((tu.get("input") or {})
                                    .get("text") or "").strip()
@@ -4871,7 +5757,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 line, bad = f"could not store it: {e}", True
                         await settle(tu, line, bad)
                         continue
-                    if (meta and TRAJECTORY is not None
+                    if (TRAJECTORY is not None
                             and tu["name"] == "recall"):
                         query = str((tu.get("input") or {})
                                     .get("query") or "")
@@ -4884,7 +5770,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                             line, bad = f"recall failed: {e}", True
                         await settle(tu, line, bad)
                         continue
-                    if (meta and TRAJECTORY is not None
+                    if (TRAJECTORY is not None
                             and tu["name"] == "compact"):
                         inp = tu.get("input")
                         inp = inp if isinstance(inp, dict) else {}
@@ -4910,12 +5796,9 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                             bad = False
                         await settle(tu, line, bad)
                         continue
-                    if meta and room.web and FETCH_PROXY and (
+                    if room.web and FETCH_PROXY and (
                             tu["name"] == "fetch_url"
                             or (tu["name"] == "web_search" and KAGI_KEY)):
-                        # A refused URL, a dead proxy or an upstream 500
-                        # costs the call as an is_error result, never the
-                        # turn.
                         inp = tu.get("input")
                         inp = inp if isinstance(inp, dict) else {}
                         key = ("query" if tu["name"] == "web_search"
@@ -4934,7 +5817,7 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                 content, is_err = str(e), True
                         await settle(tu, content, is_err)
                         continue
-                    if meta and code_enabled() and tu["name"] in (
+                    if code_enabled() and tu["name"] in (
                             "code_search", "code_read", "patch_propose", "patch_list"):
                         inp = tu.get("input")
                         inp = inp if isinstance(inp, dict) else {}
@@ -4995,6 +5878,12 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                     r = await call_bridge_tool(room, tu)
                     content = str(r.get("content", ""))[:100000]
                     is_err = bool(r.get("is_error"))
+                    digest = text_sha(content)
+                    if not is_err and bridge_seen.get(call) == (step - 1, digest):
+                        content = ("Unchanged: this call returned exactly "
+                                   "this in the previous step, and that "
+                                   "result is still above. Answer from it.")
+                    bridge_seen[call] = (step, digest)
                     await settle(tu, content, is_err)
                 stats["tool_results"] += sum(len(str(c)) for _, c, _ in results)
                 msgs = backend.results_to_messages(results)
@@ -5013,16 +5902,10 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                          "skip": tid in tiny})
                 if ended:
                     if said:
-                        # The says were rendered and voiced as they happened;
-                        # "spoken" tells the client to close the turn without
-                        # another bubble or its own TTS.
                         await finish(room, stats, usage, {"t": "chat_final",
                             "text": "\n".join(said), "spoken": True,
                             "tag": resp.get("traj_tag")})
                         return
-                    # end_turn with nothing said: the log closes as an
-                    # ordinary reply, and a second silent end leaves the
-                    # loop for the tool-free answer below.
                     text_out = "\n".join(log)
                     if not text_out:
                         break
@@ -5033,10 +5916,6 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                     await finish(room, stats, usage, {"t": "chat_final",
                         "text": text_out, "rendered": True, "tag": resp.get("traj_tag")})
                     return
-            # The budget is spent, but everything read on the way there is
-            # still in history: one tool-free call turns it into an answer,
-            # which is worth more to the reader than "(stopped)" on top of
-            # eight useful reads.
             nudge(room.history,
                   "The turn ended twice with nothing said to the user. Answer "
                   "now, in plain text, from what you found."
@@ -5049,8 +5928,6 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                     on_delta, False, buf, pending, None,
                                     on_think, think)
             room.history.append(resp["assistant"])
-            # This call ran tool-free, which is exactly where a model in the
-            # say habit writes the call out as text instead.
             resp["text"] = unwrap_say(resp["text"])
             if meta or not on_delta:
                 await speak_text(room, resp["text"])
@@ -5063,9 +5940,11 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                     if empty_ends else "(stopped: tool-call limit reached)"),
                 "tag": resp.get("traj_tag")})
         except (asyncio.CancelledError, Aborted):
-            # Cut off by the user: what streamed stays on screen and in the
-            # record, marked, so the model knows it never finished; the
-            # frame closes the bubble without an error.
+            if early_tap[0] is not None:
+                early_tap[0].finish_open(True)
+            if speculative is not None and not speculative.is_promoted:
+                speculative.abort()
+                return
             cut = True
             partial = "".join(streamed).strip()
             if partial:
@@ -5073,24 +5952,38 @@ async def agent_turn(room, text, agent=None, images=None, capture=None,
                                      "content": partial + "\n[cut off here: the user spoke]"})
             await finish(room, stats, usage, {"t": "chat_cut", "text": partial})
         except Exception as e:
+            if early_tap[0] is not None:
+                early_tap[0].finish_open(True)
+            if speculative is not None and not speculative.is_promoted:
+                speculative.abort()
+                return
             print(f"\033[33m[AGENT]\033[0m {room.name}: {e}")
-            # A turn that died with images aboard must not leave them in
-            # history: every later call would re-send them and fail the same
-            # way, bricking the room until a reset. The words stay, the
-            # pictures go. (Observed live: an OCR-bridge outage plus one
-            # image turned every following turn into the same 400.)
             strip_history_images(room, turn_user_at)
             await finish(room, stats, usage, {"t": "chat_err", "e": str(e)})
         finally:
-            room.meta_turn = False
-            if routed is not None:
-                spawn(record_route(room, routed, first_tool, cut,
-                                   route_pick is not None))
-            if shadowed is not None:
-                spawn(record_route(room, shadowed, first_tool, cut, mode="shadow"))
-            if room.turn_task is asyncio.current_task():
-                room.turn_task = None
-                room.turn_abort = None
+            if early_tap[0] is not None:
+                early_tap[0].finish_open(speculative is not None and not speculative.is_promoted)
+            if speculative is not None:
+                if speculative.is_promoted:
+                    await speculative.flush_frames()
+                real = getattr(room, '_real', room)
+                if real.speculative is speculative:
+                    real.speculative = None
+                if real.turn_task is asyncio.current_task():
+                    real.turn_task = None
+                    real.turn_abort = None
+                real.meta_turn = False
+            else:
+                room.meta_turn = False
+                if room.turn_task is asyncio.current_task():
+                    room.turn_task = None
+                    room.turn_abort = None
+            if speculative is None or speculative.is_promoted:
+                if routed is not None:
+                    spawn(record_route(room, routed, first_tool, cut,
+                                       route_pick is not None))
+                if shadowed is not None:
+                    spawn(record_route(room, shadowed, first_tool, cut, mode="shadow"))
 async def answer_models(ws, asked):
     """The listing runs as its own task: awaiting it inline would stall every
     later message on this socket behind a slow model host's timeout."""
@@ -5168,24 +6061,8 @@ def resolve_agent_config(msg):
 
 HISTORY_REPLAY_ITEMS = 20
 
-# The client packs attached files onto the wire text as "[file NAME]" header
-# lines each followed by the file body, blocks joined -- and appended to any
-# typed text -- with a blank line (static/index.html send()). Anchored to
-# that shape: a header only counts at the start of the text or after a blank
-# line, and it must fill its whole line, so a mid-sentence "[file x]" mention
-# is left alone.
 FILE_BLOCK_HEADER = re.compile(r"(?:\A|\n\n)\[file ([^\n]+)\](?=\n|\Z)")
 
-# A model called without a tool parser sometimes writes its say call as
-# plain text anyway -- observed on the budget-spent nudge call, which runs
-# tool-free: the whole reply arrived as <tool_call><function=say>... and
-# rendered (and would have been spoken) as markup. When the entire message
-# is one such wrapped call, the text inside is the reply; anything less
-# than a full match is left alone, so a reply that merely mentions the
-# syntax never loses a character. A truncated stream loses the closing
-# tags first, so a wrapper that simply never closes counts too -- but only
-# when no closing tag hides inside what would be captured, or a wrapper
-# followed by trailing words would swallow them.
 SAY_WRAP = re.compile(
     r'\A\s*<tool_call>\s*<function=say>\s*<parameter=text>\s*(.*?)\s*'
     r'</parameter>\s*(?:</function>\s*)?(?:</tool_call>\s*)?\Z', re.S)
@@ -5332,8 +6209,6 @@ def replay_items(history):
             item = {"role": "user", "text": text}
             spoken = []
             if pics:
-                # The pictures the model still sees ride along; older ones
-                # left the wire (wire_history) and leave the replay too.
                 if i in shown:
                     item["images"] = pics
                 else:
@@ -5352,9 +6227,8 @@ def replay_items(history):
         for tid, name, inp in assistant_calls(m):
             if name in ("say", "end_turn"):
                 line = str(inp.get("text") or "").strip()
-                # Folded as the live turn folded it: a line the turn
-                # already spoke is one bubble, however often it was sent.
-                if line and line != text and not already_said(spoken, line):
+                if (line and line != text and not already_said(spoken, line)
+                        and not results.get(tid, ("",))[0].startswith("already said")):
                     spoken.append(line)
                     out.append((i, True, {"role": "assistant", "text": line,
                                           "say": True, **({"usage": m["usage"]}
@@ -5458,15 +6332,8 @@ async def chat_client_handler(ws, room):
     status_task = None
     await send_json(ws, bridge_status_msg(room))
     await send_json(ws, config_status(agent))
-    # The joining socket only, never a broadcast: the room's recent visible
-    # conversation, so a second client does not arrive blind. An empty room
-    # sends no frame at all. The socket joins the room only after this
-    # replay: a turn running right now would otherwise reach it first, and
-    # the page keeps the frames it already drew over a late replay.
     items = await attach_feedback(room, visible_history(room.history))
     if items:
-        # The room's fill rides the replay rather than a frame of its own,
-        # so a join stays the same three frames it always was.
         await send_json(ws, {"t": "history", "items": items,
                                   "context": await safe_context(room)})
     room.clients.add(ws)
@@ -5478,36 +6345,21 @@ async def chat_client_handler(ws, room):
                 capture = msg.get("capture")
                 if capture not in CAPTURE_MODES:
                     capture = CAPTURE_MODE_DEFAULT
-                # park:true is a client shipping its capture strip ahead of
-                # a spoken question: the voice lane starts that turn on the
-                # server, where the browser's pending pictures were never
-                # seen, so they are held here for whichever turn comes next.
                 if msg.get("park"):
                     if text or images:
                         room.parked = {"text": text, "images": images,
                                        "capture": capture}
                     continue
-                # A capture with no question is a turn too ("what is this?"),
-                # so images alone are enough to start one.
                 if text or images:
-                    # answer defaults true so a client that predates the brain
-                    # button keeps its old behaviour exactly.
                     spawn(agent_turn(room, text, agent, images, capture,
                                      answer=bool(msg.get("answer", True)),
                                      origin=ws))
             elif msg.get("t") == "feedback":
                 tag = field(msg, "tag")
                 label = field(msg, "label")
-                # good/bad is the whole vocabulary on purpose: the label
-                # feeds a training filter, and a filter keyed on an open
-                # string set silently trains on typos.
                 if tag and label in ("good", "bad"):
                     spawn(send_feedback(room, agent, tag, label))
             elif msg.get("t") == "generate":
-                # The brain button: answer what is already recorded. Both
-                # refusals are states the button is not supposed to be
-                # offered in, so they say what is wrong rather than quietly
-                # starting a turn that answers the wrong thing.
                 if room.turn_lock.locked():
                     await chat_err(ws, "a turn is already running -- wait for it to finish")
                     continue
@@ -5517,26 +6369,15 @@ async def chat_client_handler(ws, room):
                     continue
                 spawn(agent_turn(room, None, agent))
             elif msg.get("t") == "reset":
-                # Guarded like the rewind below it, and for the same reason:
-                # a clear landing mid-turn lets the running agent_turn append
-                # its assistant message to an empty history, and an
-                # assistant-first history is what compact_history documents
-                # the API as rejecting. The room would then answer nothing
-                # until someone reset it again.
                 if room.turn_lock.locked():
                     await chat_err(ws, "a turn is still running -- wait for it to finish, "
                         "then reset")
                     continue
                 room.history.clear()
                 await send_json(ws, {"t": "reset_ok"})
-                # Every other client is still rendering a log the server no
-                # longer has; rewind tells them all, and so does this.
                 await room_broadcast(room, {"t": "history", "items": [],
                                             "reset": True})
             elif msg.get("t") == "rewind":
-                # Not queued behind the lock on purpose: a rewind decided
-                # before the running turn's answer would land after it and
-                # silently throw that answer away.
                 if room.turn_lock.locked():
                     await chat_err(ws, "a turn is still running -- wait for it to finish, "
                         "then rewind")
@@ -5547,15 +6388,11 @@ async def chat_client_handler(ws, room):
                         "there is nothing to rewind to")
                     continue
                 await record_event(room, 'rewind', item["role"], item["text"])
-                # reset:true tells every client, joined or mid-session, to
-                # drop its log and re-render from these items.
                 await room_broadcast(room, {
                     "t": "history", "items": await attach_feedback(
                         room, visible_history(room.history)),
                     "reset": True, "context": await safe_context(room)})
             elif msg.get("t") == "compact_edit":
-                # The reader corrected the summary a compaction wrote: the
-                # folded-in note is swapped in place and every view redraws.
                 if room.turn_lock.locked():
                     await chat_err(ws, "a turn is still running -- wait for it to finish, "
                         "then save the summary")
@@ -5572,12 +6409,6 @@ async def chat_client_handler(ws, room):
                         room, visible_history(room.history)),
                     "reset": True, "context": await safe_context(room)})
             elif msg.get("t") == "models":
-                # Answered on this socket only, against the agent config in
-                # force here -- the per-connection override when one was set.
-                # A request carrying api/host/key fields is a draft: the
-                # settings sheet asking for the fields as edited, before any
-                # t:config saved them, under the same host allowlist and
-                # key-scoping rules as t:config itself.
                 if any(field(msg, k) for k in ("api", "host", "key")):
                     asked, err = resolve_agent_config(msg)
                     if err:
@@ -5587,17 +6418,10 @@ async def chat_client_handler(ws, room):
                     asked["model"] = agent["model"]
                 else:
                     asked = dict(agent)
-                # At most one listing in flight per socket: a new request
-                # supersedes the old one, so a slow host cannot pile up a
-                # queue of stale answers behind it.
                 if models_task is not None and not models_task.done():
                     models_task.cancel()
                 models_task = spawn(answer_models(ws, asked))
             elif msg.get("t") == "server_status":
-                # The settings sheet's whole-server snapshot, answered on
-                # this socket only against the agent config in force here.
-                # Superseded like the models listing: a new query cancels
-                # the one still probing.
                 if status_task is not None and not status_task.done():
                     status_task.cancel()
                 status_task = spawn(answer_server_status(ws, dict(agent)))
@@ -5624,8 +6448,6 @@ async def chat_client_handler(ws, room):
 async def bridge_handler(ws, room):
     warn('BRIDGE', f"connected to room '{room.name}'")
     if room.bridge is not None:
-        # The old handler's cleanup skips when it is no longer the room's
-        # bridge, so its unanswered calls are failed here or never.
         for fut in room.pending.values():
             if not fut.done():
                 fut.set_result({"content": "Console bridge replaced by a newer "
@@ -5696,8 +6518,6 @@ async def tools_call(room, ws, msg):
     name = str(msg.get("name") or "")
     inp = msg.get("input") if isinstance(msg.get("input"), dict) else {}
     if any(t.get("name") == name for t in room.tools):
-        # The lane shares room.pending with agent turns, whose ids are
-        # model-issued; a lane-owned id can never collide with those.
         block = {"id": "lane-%d" % TOOLS_LANE_SEQ(), "name": name,
                  "input": inp}
         res = await call_bridge_tool(room, block)
@@ -5737,9 +6557,6 @@ async def tools_handler(ws, room):
         warn('TOOLS', f"lane closed on room '{room.name}'")
 
 TUNING = {
-    # name: (lowest, highest) accepted by the realtime upstream. Anything
-    # outside is clamped rather than refused: a slider that silently stops
-    # working is worse than one that stops moving.
     'threshold': (0.0, 1.0),
     'prefix_padding_ms': (0, 1000),
     'silence_duration_ms': (50, 5000),
@@ -5760,13 +6577,19 @@ def clamp_tuning(msg):
         out[name] = v if name == 'threshold' else int(round(v))
     return out
 
-def session_payload(room):
+def session_payload(room, codec=None):
+    if codec is None:
+        lane = getattr(room, '_lane', None)
+        codec = getattr(lane, 'codec', 'pcm16') if lane is not None else 'pcm16'
+    fmt = 'opus' if codec == 'opus' else 'pcm16'
     turn = {"type": "server_vad", "create_response": False,
             "interrupt_response": True}
+    if SPECULATIVE_ON:
+        turn["speculative_transcription"] = True
     turn.update(room.turn)
     session = {"turn_detection": turn,
-               "input_audio_format": "pcm16",
-               "output_audio_format": "pcm16"}
+               "input_audio_format": fmt,
+               "output_audio_format": fmt}
     if room.tts_voice:
         session["voice"] = room.tts_voice
     session["speed"] = room.tts_rate
@@ -5795,16 +6618,95 @@ async def apply_voice_settings(room):
     except Exception:
         pass
 
-async def drop_speech(up, q, done):
+IGNORED_UPSTREAM_ERROR_CODES = frozenset({
+    "response_cancel_not_active",
+    "input_audio_buffer_commit_empty",
+    "input_audio_buffer_empty",
+    "invalid_audio_format",
+})
+
+def _ws_is_open(ws):
+    state = getattr(ws, 'state', None)
+    if state is not None:
+        return getattr(state, 'name', None) == 'OPEN' or state == 1
+    closed = getattr(ws, 'closed', None)
+    if closed is not None:
+        return not closed
+    return True
+
+def _clear_active_response(state, expect_delayed_created=False):
+    if expect_delayed_created and state.active_response_id and not state.active_server_response_id:
+        state.pending_cancels += 1
+    if state.active_response_id:
+        state.retired_response_ids.add(state.active_response_id)
+    if state.active_server_response_id:
+        state.retired_response_ids.add(state.active_server_response_id)
+    state.active_response_id = None
+    state.active_server_response_id = None
+    state.active_create_event_id = None
+    state.active_commit_event_id = None
+    state.active_audio_started = False
+
+def _cancel_pending_recoveries(state):
+    state.drop_epoch += 1
+    for st in list(state.pending_recoveries):
+        st.cancel(silent=True)
+    state.pending_recoveries.clear()
+
+def _note_response_created(state, sid):
+    if not sid:
+        return
+    if sid in state.retired_response_ids:
+        if state.pending_cancels > 0:
+            state.pending_cancels -= 1
+        return
+    if sid.startswith("portal_resp_"):
+        if state.active_response_id and sid == state.active_response_id:
+            state.active_server_response_id = sid
+        else:
+            if state.pending_cancels > 0:
+                state.pending_cancels -= 1
+            state.retired_response_ids.add(sid)
+        return
+    if state.pending_cancels > 0:
+        state.pending_cancels -= 1
+        state.retired_response_ids.add(sid)
+        return
+    if state.active_response_id and not state.active_server_response_id:
+        state.active_server_response_id = sid
+
+def _unshift_speak(q, text):
+    if q.empty():
+        q.put_nowait(text)
+    else:
+        q._queue.appendleft(text)
+
+async def drop_speech(up, q, done, room=None, lane=None):
     """Silence now: nothing queued survives, and the response being spoken is
     cancelled. A response cancelled before its brackets opened never reports
     done, so the one-outstanding gate is reopened here rather than waited on."""
     while not q.empty():
-        q.get_nowait()
-    await up.send(json.dumps({"type": "response.cancel"}))
+        item = q.get_nowait()
+        if isinstance(item, SpeakStream):
+            item.cancel(silent=True)
+    state = lane if lane is not None else (room._lane if room is not None else None)
+    rid = None
+    was_spec_uncommitted = False
+    if room is not None and (lane is None or room._lane is lane):
+        room.speech_muted_gen = room.turn_gen
+    if state is not None:
+        _cancel_pending_recoveries(state)
+        state.prepaid_lines.clear()
+        rid = state.active_response_id
+        if state.active_stream is not None:
+            was_spec_uncommitted = state.active_stream.speculative and not state.active_stream.commit_sent
+            state.active_stream.cancel(silent=True)
+        _clear_active_response(state, expect_delayed_created=(rid is not None and not was_spec_uncommitted))
+    if rid:
+        await up.send(json.dumps({"type": "response.cancel", "response_id": rid}))
     done.set()
 
-async def voice_up(ws, up, room, q, done, listen=False):
+async def voice_up(ws, up, room, q, done, listen=False, lane=None):
     """Browser PCM16 24 kHz mono -> input_audio_buffer.append. Binary frames
     are not accepted on the realtime socket, so base64 is the only path. Text
     frames carry the mic owner's switches: auto-answer decides whether a
@@ -5813,8 +6715,11 @@ async def voice_up(ws, up, room, q, done, listen=False):
     A listen lane is playback-only: its binary frames are dropped so nothing
     it sends can reach the transcriber, and auto belongs to the mic owner, so
     a listen lane may not flip it either."""
+    lane = lane if lane is not None else room._lane
     try:
         async for message in ws:
+            if room.audio is not ws:
+                break
             if isinstance(message, bytes) and message:
                 if listen:
                     continue
@@ -5826,20 +6731,23 @@ async def voice_up(ws, up, room, q, done, listen=False):
                     msg = json.loads(message)
                 except ValueError:
                     continue
+                if room.audio is not ws:
+                    break
                 kind = msg.get("t")
                 if kind == "auto":
                     if not listen:
                         room.auto = bool(msg.get("on"))
+                        if not room.auto:
+                            abort_speculative_turn(room)
                 elif kind == "speak":
                     room.speak_on = bool(msg.get("on"))
                     if not room.speak_on:
-                        await drop_speech(up, q, done)
+                        abort_speculative_turn(room)
+                        await drop_speech(up, q, done, room, lane=lane)
                 elif kind == "speak_stop":
-                    await drop_speech(up, q, done)
+                    abort_speculative_turn(room)
+                    await drop_speech(up, q, done, room, lane=lane)
                 elif kind == "tune":
-                    # A settings save merges: a key the message does not
-                    # carry keeps its current value, so a rate or voice the
-                    # agent set through tune_voice is not silently reset.
                     room.turn = clamp_tuning(msg)
                     if "voice" in msg:
                         voice = field(msg, "voice")
@@ -5854,90 +6762,338 @@ async def voice_up(ws, up, room, q, done, listen=False):
     except websockets.exceptions.ConnectionClosed:
         pass
 
-async def voice_down(ws, up, room, q, done):
+async def voice_down(ws, up, room, q, done, lane=None):
     """speaches -> browser: audio as binary frames, VAD edges, partial
     transcripts and cancellation as JSON control frames, and each finished
     transcript into the agent loop."""
+    lane = lane if lane is not None else room._lane
     heard = {}
     try:
         async for ev in json_frames(up):
+            if room.audio is not ws:
+                break
             typ = ev.get("type")
-            if typ == "response.output_audio.delta":
+            if typ == "session.updated":
+                sess = ev.get("session") or {}
+                in_fmt = sess.get("input_audio_format") or ""
+                out_fmt = sess.get("output_audio_format") or ""
+                if lane.codec == "opus" and (
+                        (in_fmt and in_fmt != "opus")
+                        or (out_fmt and out_fmt != "opus")):
+                    lane.codec = "pcm16"
+                    await send_json(ws, {"t": "audio_codec", "codec": "pcm16"})
+            elif typ == "response.created":
+                sid = (ev.get("response") or {}).get("id") or ""
+                _note_response_created(lane, sid)
+            elif typ == "response.output_audio.delta":
                 try:
                     pcm = base64.b64decode(ev.get("delta") or "")
                 except Exception:
                     continue
                 if pcm:
+                    rid = ev.get("response_id") or ""
+                    if lane.active_response_id is not None and (
+                            not rid or not rid.startswith("portal_resp_") or rid == lane.active_response_id):
+                        lane.active_audio_started = True
+                        if lane.active_stream is not None:
+                            lane.active_stream.audio_started = True
                     await ws.send(pcm)
             elif typ in ("conversation.item.input_audio_transcription.delta",
                          "input_audio_buffer.partial_transcription"):
-                # Two spellings of the same thing: the realtime API streams
-                # deltas to append, speaches replaces the whole partial.
                 item = ev.get("item_id") or ""
-                if typ.endswith(".delta"):
-                    said = heard.get(item, "") + (ev.get("delta") or "")
-                else:
-                    said = ev.get("transcript") or ev.get("text") or ""
-                heard[item] = said
+                previous, was_full = heard.get(item, ("", False))
+                full = typ == "input_audio_buffer.partial_transcription"
+                if not full and was_full:
+                    continue
+                said = ((ev.get("transcript") or ev.get("text") or "") if full
+                        else previous + (ev.get("delta") or ""))
+                if (full and not said.strip()) or (said, full) == (previous, was_full):
+                    continue
+                heard[item] = (said, full)
                 if said.strip():
                     await send_json(ws, {"t": "partial", "text": said})
-                    # The first words of a partial confirm a barge-in (VAD
-                    # alone fires on a cough): the running answer is cut
-                    # here, before the utterance is even finished.
-                    if room.auto and abort_turn(room):
-                        await drop_speech(up, q, done)
+                    if room.audio is not ws:
+                        break
+                    if room.auto and (
+                            abort_turn(room) or not q.empty()
+                            or lane.active_response_id is not None
+                            or lane.active_stream is not None):
+                        await drop_speech(up, q, done, room, lane=lane)
+            elif typ == "input_audio_buffer.speculative_transcription":
+                if room.audio is ws and SPECULATIVE_ON and room.auto and not lane.listen:
+                    said = (ev.get("transcript") or "").strip()
+                    if said:
+                        start_speculative_turn(room, said)
             elif typ == "conversation.item.input_audio_transcription.completed":
                 heard.pop(ev.get("item_id") or "", None)
                 said = (ev.get("transcript") or "").strip()
                 if not said:
-                    # VAD heard speech that transcribed to nothing; say so, or
-                    # the browser is left showing a partial that never lands.
+                    if room.audio is ws:
+                        abort_speculative_turn(room)
                     await send_json(ws, {"t": "heard_nothing"})
                 elif room.auto:
-                    # Normally cut already at the first partial; an upstream
-                    # that sends no partials is cut here instead.
-                    if abort_turn(room):
-                        await drop_speech(up, q, done)
-                    # agent_turn records and broadcasts the question once to
-                    # every chat client, including the mic owner's chat lane.
-                    spawn(agent_turn(room, said))
+                    if room.audio is not ws:
+                        break
+                    if not resolve_speculative_turn(room, said):
+                        if (abort_turn(room) or not q.empty()
+                                or lane.active_response_id is not None
+                                or lane.active_stream is not None):
+                            await drop_speech(up, q, done, room, lane=lane)
+                        spawn(agent_turn(room, said))
                 else:
+                    if room.audio is ws:
+                        abort_speculative_turn(room)
                     await send_json(ws, {"t": "dictated", "text": said})
             elif typ == "input_audio_buffer.speech_started":
                 heard.clear()
+                if room.audio is ws:
+                    abort_speculative_turn(room, silent=True)
                 await send_json(ws, {"t": "speech_started"})
             elif typ == "input_audio_buffer.speech_stopped":
                 await send_json(ws, {"t": "speech_stopped"})
             elif typ == "response.done":
-                status = (ev.get("response") or {}).get("status") or ""
+                resp = ev.get("response") or {}
+                rid = resp.get("id") or ""
+                status = resp.get("status") or ""
+                if lane.active_response_id is None:
+                    if status == "cancelled":
+                        await send_json(ws, {"t": "speak_cancelled"})
+                    continue
+                if not rid:
+                    if lane.active_server_response_id is None:
+                        continue
+                elif rid.startswith("portal_resp_"):
+                    if rid != lane.active_response_id:
+                        continue
+                else:
+                    if rid in lane.retired_response_ids:
+                        continue
+                    if lane.active_server_response_id is None or rid != lane.active_server_response_id:
+                        continue
+                _clear_active_response(lane)
                 if status == "cancelled":
+                    _cancel_pending_recoveries(lane)
                     while not q.empty():
-                        q.get_nowait()
+                        item = q.get_nowait()
+                        if isinstance(item, SpeakStream):
+                            item.cancel(silent=True)
                     await send_json(ws, {"t": "speak_cancelled"})
                 done.set()
+                if lane.active_stream is not None:
+                    lane.active_stream.wake()
             elif typ == "error":
                 err = ev.get("error") or {}
-                warn('AUDIO', f"{room.name}: upstream {err.get('code')} {err.get('message')}")
+                code = err.get("code") or ""
+                ev_id = err.get("event_id") or ""
+                detail = f"{code} {err.get('message')}"
+                if code in IGNORED_UPSTREAM_ERROR_CODES:
+                    continue
+                warn('AUDIO', f"{room.name}: upstream {detail}")
+                if lane.active_response_id is None:
+                    continue
+                matched_create = bool(ev_id and ev_id == lane.active_create_event_id)
+                matched_commit = bool(ev_id and ev_id == lane.active_commit_event_id)
+                uncorrelated = not ev_id
+                if not matched_create and not matched_commit and not uncorrelated:
+                    continue
+                st = lane.active_stream
+                if st is not None and re.search(r'stream_text|unknown|unsupported', detail, re.I):
+                    if room.audio is ws:
+                        room.stream_text_ok = False
+                if (st is not None and st.speculative
+                        and not st.audio_started and not lane.active_audio_started
+                        and not st.cancelled):
+                    st.failed_before_audio = True
+                    if matched_commit or st.commit_sent:
+                        epoch = lane.drop_epoch
+                        def _can_recover(_epoch=epoch, _lane=lane, _room=room, _ws=ws):
+                            return (
+                                _epoch == _lane.drop_epoch
+                                and _room.audio is _ws
+                                and _room.speak_on
+                                and not _speech_muted(_room)
+                            )
+                        if st.ended and st.full_text.strip() and not st.recovered:
+                            if _can_recover():
+                                st.recovered = True
+                                _unshift_speak(q, st.full_text)
+                        elif not st.ended:
+                            lane.pending_recoveries.add(st)
+                            def _on_end(txt, _q=q, _st=st, _lane=lane, _ok=_can_recover):
+                                _lane.pending_recoveries.discard(_st)
+                                if _ok() and txt.strip():
+                                    _unshift_speak(_q, txt)
+                            st.arm_recover_on_end(_on_end)
+                _clear_active_response(
+                    lane,
+                    expect_delayed_created=(not matched_create and not (st is not None and st.speculative and not st.commit_sent)),
+                )
                 done.set()
+                if lane.active_stream is not None:
+                    lane.active_stream.wake()
     except websockets.exceptions.ConnectionClosed:
         pass
 
-async def voice_speak(ws, up, room, q, done):
+async def _voice_speak_stream(ws, up, room, q, done, entry, seq, lane=None):
+    lane = lane if lane is not None else room._lane
+    lane.active_stream = entry
+    try:
+        while not entry.cancelled and not ''.join(entry.deltas).strip():
+            if entry.ended:
+                return seq
+            await entry.wait()
+        if entry.cancelled:
+            return seq
+
+        seq += 1
+        response_id = f"portal_resp_{seq}"
+        create_ev_id = f"portal_rsp_{seq}"
+        commit_ev_id = f"portal_cmt_{seq}"
+        cancel_ev_id = f"portal_can_{seq}"
+        done.clear()
+        lane.active_response_id = response_id
+        lane.active_server_response_id = None
+        lane.active_create_event_id = create_ev_id
+        lane.active_commit_event_id = None
+        lane.active_audio_started = False
+        entry.opened = True
+        entry.response_id = response_id
+        is_spec = entry.speculative and not entry.committed
+        if not is_spec:
+            entry.commit_sent = True
+        response = ({"response_id": response_id, "stream_text": True, "speculative": True}
+                    if is_spec else {"response_id": response_id, "stream_text": True})
+        await up.send(json.dumps({
+            "type": "response.create",
+            "event_id": create_ev_id,
+            "response": response,
+        }))
+
+        async def flush_deltas():
+            while entry.deltas:
+                delta = entry.deltas.pop(0)
+                if not delta:
+                    continue
+                if entry.commit_sent:
+                    await send_json(ws, {"t": "speaking", "text": delta})
+                else:
+                    entry.held_text += delta
+                await up.send(json.dumps({
+                    "type": "response.text.delta",
+                    "response_id": response_id,
+                    "delta": delta,
+                }))
+
+        async def maybe_commit():
+            if entry.committed and not entry.commit_sent:
+                entry.commit_sent = True
+                lane.active_commit_event_id = commit_ev_id
+                if entry.held_text:
+                    await send_json(ws, {"t": "speaking", "text": entry.held_text})
+                    entry.held_text = ''
+                await up.send(json.dumps({
+                    "type": "response.commit",
+                    "event_id": commit_ev_id,
+                    "response_id": response_id,
+                }))
+
+        while True:
+            await flush_deltas()
+            await maybe_commit()
+            if entry.cancelled or entry.ended or done.is_set():
+                break
+            await entry.wait()
+
+        if entry.cancelled:
+            was_open = lane.active_response_id == response_id
+            if was_open:
+                _clear_active_response(lane, expect_delayed_created=(not entry.speculative or entry.commit_sent))
+            if not entry.suppress_cancel and was_open:
+                await up.send(json.dumps({
+                    "type": "response.cancel",
+                    "event_id": cancel_ev_id,
+                    "response_id": response_id,
+                }))
+            done.set()
+            return seq
+        if done.is_set():
+            if entry.commit_sent and not entry.failed_before_audio and q.empty():
+                await send_json(ws, {"t": "speak_idle"})
+            return seq
+
+        await flush_deltas()
+        await up.send(json.dumps({"type": "response.text.done", "response_id": response_id}))
+        await maybe_commit()
+
+        if not entry.commit_sent:
+            while not entry.committed and not entry.cancelled and not done.is_set():
+                timed_out = await entry.wait(SPEAK_TIMEOUT)
+                if timed_out:
+                    warn('AUDIO', f"{room.name}: speak {seq} speculative timed out")
+                    entry.cancelled = True
+                    break
+            if entry.cancelled:
+                was_open = lane.active_response_id == response_id
+                if was_open:
+                    _clear_active_response(lane, expect_delayed_created=False)
+                if not entry.suppress_cancel and was_open and not done.is_set():
+                    await up.send(json.dumps({
+                        "type": "response.cancel",
+                        "event_id": cancel_ev_id,
+                        "response_id": response_id,
+                    }))
+                done.set()
+                return seq
+            if done.is_set():
+                return seq
+            await maybe_commit()
+
+        try:
+            await asyncio.wait_for(done.wait(), SPEAK_TIMEOUT)
+        except asyncio.TimeoutError:
+            warn('AUDIO', f"{room.name}: speak {seq} timed out")
+            if lane.active_response_id == response_id:
+                _clear_active_response(lane, expect_delayed_created=True)
+            done.set()
+        if q.empty() and not entry.failed_before_audio:
+            await send_json(ws, {"t": "speak_idle"})
+        return seq
+    finally:
+        if lane.active_stream is entry:
+            lane.active_stream = None
+        if entry.response_id and lane.active_response_id == entry.response_id:
+            _clear_active_response(lane)
+
+async def voice_speak(ws, up, room, q, done, lane=None):
     """At most one outstanding response: a second response.create while one is
     open is rejected, and the rejected item is then spoken out of order later.
-    A response cancelled before its brackets opened emits no response.done at
-    all, so the gate falls back on a timeout.
+    A response cancelled before its brackets opened (including uncommitted
+    speculative responses) emits no response.done at all, so uncommitted
+    speculative cancels reopen the gate immediately and live responses fall
+    back on a timeout.
 
     Each chunk is announced before it is synthesised, so the browser can follow
     the reply's audio through the text it is reading."""
+    lane = lane if lane is not None else room._lane
     seq = 0
     try:
         while True:
-            text = await q.get()
+            item = await q.get()
+            if isinstance(item, SpeakStream):
+                seq = await _voice_speak_stream(ws, up, room, q, done, item, seq, lane=lane)
+                continue
+            text = item
             if not text.strip():
                 continue
             seq += 1
+            response_id = f"portal_resp_{seq}"
+            create_ev_id = f"portal_rsp_{seq}"
             done.clear()
+            lane.active_response_id = response_id
+            lane.active_server_response_id = None
+            lane.active_create_event_id = create_ev_id
+            lane.active_commit_event_id = None
+            lane.active_audio_started = False
             await send_json(ws, {"t": "speaking", "text": text})
             item_id = f"portal_item_{seq}"
             await up.send(json.dumps({
@@ -5947,12 +7103,16 @@ async def voice_speak(ws, up, room, q, done):
                          "status": "completed",
                          "content": [{"type": "output_text", "text": text}]}}))
             await up.send(json.dumps({"type": "response.create",
-                                      "event_id": f"portal_rsp_{seq}",
-                                      "response": {"speak_item_id": item_id}}))
+                                      "event_id": create_ev_id,
+                                      "response": {"response_id": response_id,
+                                                   "speak_item_id": item_id}}))
             try:
                 await asyncio.wait_for(done.wait(), SPEAK_TIMEOUT)
             except asyncio.TimeoutError:
                 warn('AUDIO', f"{room.name}: speak {seq} timed out")
+                if lane.active_response_id == response_id:
+                    _clear_active_response(lane, expect_delayed_created=True)
+                done.set()
             if q.empty():
                 await send_json(ws, {"t": "speak_idle"})
     except websockets.exceptions.ConnectionClosed:
@@ -5969,47 +7129,65 @@ async def evict_lane(ws, by):
     except Exception:
         pass
 
-async def audio_handler(ws, room, listen=False):
+async def audio_handler(ws, room, listen=False, codec='pcm16'):
+    if not _ws_is_open(ws):
+        return
     if not SPEACHES_WS:
         await send_json(ws, {"t": "audio_err", "e":
             "no realtime upstream configured -- set PORTAL_SPEACHES_WS"})
         return
-    warn('AUDIO', f"connected to room '{room.name}'" + (" (listen)" if listen else ""))
-    # The claim is atomic on the event loop: no await between reading the old
-    # lane and installing the new one, so two racing connections converge to
-    # exactly one live lane. A mic lane may evict any lane; a listen lane may
-    # not evict a live mic -- the newcomer is refused instead, leaving the
-    # mic lane's queue and upstream untouched.
+    codec = 'opus' if codec == 'opus' else 'pcm16'
+    warn('AUDIO', f"connected to room '{room.name}'" + (" (listen)" if listen else "")
+         + (" [opus]" if codec == 'opus' else ""))
     old = room.audio
     if old is not None and listen and not room.audio_listen:
         await evict_lane(ws, "mic")
         return
-    # A listen lane counts as room.audio on purpose: the user is in the voice
-    # scenario, so replies stay voiced upstream and meta mode stays on. It
-    # also means the newest lane, mic or listen, is the only queue consumer:
-    # each lane's tasks hold their own queue and gate, so an evicted lane
-    # still winding down cannot steal a chunk or open the new lane's gate.
+    if old is not None:
+        abort_speculative_turn(room)
+    lane = _AudioLaneState(ws=ws, listen=listen, codec=codec)
     room.audio = ws
     room.audio_listen = listen
-    room.speak_q = asyncio.Queue()
-    room.speak_done = asyncio.Event()
-    q, done = room.speak_q, room.speak_done
+    room._lane = lane
+    q, done = lane.speak_q, lane.speak_done
     room.speak_on = True
     if old is not None:
         await evict_lane(old, "listen" if listen else "mic")
     url = SPEACHES_WS + '/v1/realtime?intent=conversation'
-    kw = {'max_size': None}
-    if url.startswith('wss://'):
-        kw['ssl'] = SSL_CTX
+    fallback_url = (SPEACHES_FALLBACK_WS + '/v1/realtime?intent=conversation'
+                    if SPEACHES_FALLBACK_WS and SPEACHES_FALLBACK_WS != SPEACHES_WS else '')
     tasks = []
     up = None
     try:
-        up = await ws_connect(url, **kw)
+        try:
+            kw = {'max_size': None}
+            if url.startswith('wss://'):
+                kw['ssl'] = SSL_CTX
+            if fallback_url:
+                kw['open_timeout'] = 3
+            up = await ws_connect(url, **kw)
+        except Exception as primary_err:
+            if not fallback_url:
+                raise
+            warn('AUDIO', f"{room.name}: primary realtime {SPEACHES_WS} failed ({primary_err}); falling back to {SPEACHES_FALLBACK_WS}")
+            fb_kw = {'max_size': None}
+            if fallback_url.startswith('wss://'):
+                fb_kw['ssl'] = SSL_CTX
+            up = await ws_connect(fallback_url, **fb_kw)
+        if room.audio is not ws:
+            try:
+                await up.close()
+            except Exception:
+                pass
+            up = None
+            return
         room.voice = up
-        await up.send(json.dumps(session_payload(room)))
-        tasks = [asyncio.create_task(voice_up(ws, up, room, q, done, listen)),
-                 asyncio.create_task(voice_down(ws, up, room, q, done)),
-                 asyncio.create_task(voice_speak(ws, up, room, q, done))]
+        await up.send(json.dumps(session_payload(room, codec=lane.codec)))
+        if lane.codec == 'opus':
+            await send_json(ws, {"t": "audio_codec", "codec": "opus"})
+        tasks = [asyncio.create_task(voice_up(ws, up, room, q, done, listen, lane=lane)),
+                 asyncio.create_task(voice_down(ws, up, room, q, done, lane=lane)),
+                 asyncio.create_task(voice_speak(ws, up, room, q, done, lane=lane))]
         finished, _ = await asyncio.wait(tasks,
                                          return_when=asyncio.FIRST_COMPLETED)
         for t in finished:
@@ -6024,6 +7202,10 @@ async def audio_handler(ws, room, listen=False):
         except Exception:
             pass
     finally:
+        if room.audio is ws:
+            abort_speculative_turn(room)
+            lane.prepaid_lines.clear()
+        _cancel_pending_recoveries(lane)
         for t in tasks:
             t.cancel()
         if up is not None:
@@ -6047,13 +7229,11 @@ def first_header(request, name):
     values = request.headers.get_all(name)
     return values[0] if values else None
 
-
 SAFE_COOKIE = 'portal-safe'
 
 def safe_mode(request):
     cookie = first_header(request, "Cookie") or ''
     return any(c.strip() == SAFE_COOKIE + '=1' for c in cookie.split(';'))
-
 
 def origin_ok(request):
     """Whether this handshake's Origin may open a socket here. Compared
@@ -6086,11 +7266,9 @@ def _json_response(status, obj):
     return _response(status, json.dumps(obj).encode(), 'application/json',
                      NO_STORE, reason='OK' if status == 200 else 'Error')
 
-
 OCR_PAGE_EXTS = (('.png', 'image/png'), ('.jpg', 'image/jpeg'),
                  ('.jpeg', 'image/jpeg'), ('.webp', 'image/webp'),
                  ('.gif', 'image/gif'))
-
 
 def ocr_page_ext(media_type):
     for ext, mt in OCR_PAGE_EXTS:
@@ -6098,18 +7276,14 @@ def ocr_page_ext(media_type):
             return ext
     return '.png'
 
-
 def is_sha(s):
     return isinstance(s, str) and bool(re.fullmatch(r'[0-9a-f]{64}', s))
-
 
 def ocr_feedback_dir():
     return os.path.join(DATA_DIR, 'ocr-feedback')
 
-
 def ocr_pages_dir():
     return os.path.join(ocr_feedback_dir(), 'pages')
-
 
 def stored_page(sha):
     """(path, media type) of a stored page image, else None."""
@@ -6119,7 +7293,6 @@ def stored_page(sha):
             return full, mt
     return None
 
-
 def page_sidecar(sha):
     """The elements sidecar a page's first correction wrote, else {}."""
     try:
@@ -6127,7 +7300,6 @@ def page_sidecar(sha):
             return json.load(f)
     except (OSError, ValueError):
         return {}
-
 
 def ocr_feedback_rows():
     if not DATA_DIR:
@@ -6137,7 +7309,6 @@ def ocr_feedback_rows():
             return [json.loads(line) for line in f if line.strip()]
     except (OSError, ValueError):
         return []
-
 
 def ocr_feedback_http(path):
     """Read side of the ocr-feedback store: the document library and the
@@ -6205,24 +7376,12 @@ def ocr_feedback_http(path):
 
     return _json_response(404, {'error': 'unknown ocr-feedback route'})
 
-
-# ---- OCR model delivery ---------------------------------------------------
-# /ocr-model hands a W4 snapshot to an in-browser wgpu engine
-# (static/ocr-full-wgpu.html for dots), which lands each file in OPFS once
-# and verifies it against the manifest's sha256, so this side stays a dumb
-# read-only mirror. The bare routes mirror PORTAL_OCR_MODEL_DIR unchanged
-# (the dots contract); ?family=<fam> selects another family's dir from
-# PORTAL_MODEL_FAMILY_DIRS, a comma list of fam=dir pairs (e.g.
-# q38=/srv/models/q38-trunk), so new model families ride the same manifest
-# and byte lanes instead of growing route twins.
-
 OCR_MODEL_DIR = os.environ.get('PORTAL_OCR_MODEL_DIR', '')
 OCR_MODEL_FAMILY_DIRS = dict(
     kv.split('=', 1)
     for kv in os.environ.get('PORTAL_MODEL_FAMILY_DIRS', '').split(',')
     if '=' in kv)
 _OCR_MODEL_SHA_CACHE = {}
-
 
 def ocr_model_files(base):
     """Top-level regular files of the snapshot dir (symlinks followed:
@@ -6234,7 +7393,6 @@ def ocr_model_files(base):
         if not name.startswith('.') and os.path.isfile(full):
             out.append((name, full))
     return out
-
 
 def ocr_model_sha256(full):
     """Hashing a multi-GB snapshot is seconds of work, so digests are
@@ -6250,7 +7408,6 @@ def ocr_model_sha256(full):
                 h.update(chunk)
         got = _OCR_MODEL_SHA_CACHE[key] = h.hexdigest()
     return got
-
 
 def ocr_model_http(path):
     """Read-only model mirror. An unset or unknown dir degrades to an
@@ -6295,24 +7452,14 @@ def ocr_model_http(path):
 
     return _json_response(404, {'error': 'unknown ocr-model route'})
 
-
-# ---- OCR adapter training -------------------------------------------------
-# The /ocr-read training loop: corrections in the feedback store become a
-# QLoRA adapter on the serving engine. Three stages run in order -- the
-# converter (feedback rows -> dump-input jsonl), the vision dump (jsonl ->
-# safetensors dataset, GPU), and the engine's /v1/fine_tuning job -- and each
-# stage's progress is pushed to every open /ocr-read socket as {t:'ocr_train'}
-# frames, so the page shows the run live without owning it.
-
 OCR_TRAIN_CONVERT = os.environ.get('PORTAL_OCR_TRAIN_CONVERT', '')
 OCR_TRAIN_DUMP = os.environ.get('PORTAL_OCR_TRAIN_DUMP', '')
 OCR_TRAIN_BASE = os.environ.get('PORTAL_OCR_TRAIN_BASE', '')
 
 OCR_TRAIN = {'run': None, 'task': None, 'loaded': None}
 OCR_TRAIN_WATCHERS = set()
-OCR_TRAIN_EVAL_HOLDOUT = 10  # every Nth row lands in the validation set
+OCR_TRAIN_EVAL_HOLDOUT = 10
 OCR_TRAIN_POLL_SECONDS = 2.0
-
 
 def ocr_train_missing():
     missing = []
@@ -6328,10 +7475,8 @@ def ocr_train_missing():
         missing.append('PORTAL_UPSTREAM')
     return missing
 
-
 def ocr_train_root():
     return os.path.join(DATA_DIR, 'ocr-train')
-
 
 def ocr_train_run_name(n_pages):
     """Adapter names carry their provenance: when it was trained and on how
@@ -6345,7 +7490,6 @@ def ocr_train_run_name(n_pages):
         n += 1
     return name
 
-
 def ocr_train_run_view():
     run = OCR_TRAIN['run']
     if run is None:
@@ -6353,7 +7497,6 @@ def ocr_train_run_view():
     return {k: run.get(k) for k in (
         'name', 'stage', 'pages', 'rows_train', 'rows_eval', 'job_id',
         'job_status', 'started', 'finished', 'error', 'metrics')}
-
 
 async def ocr_train_push():
     frame = json.dumps({'t': 'ocr_train', 'run': ocr_train_run_view()})
@@ -6363,11 +7506,9 @@ async def ocr_train_push():
         except Exception:
             OCR_TRAIN_WATCHERS.discard(w)
 
-
 async def ocr_train_stage(**kw):
     OCR_TRAIN['run'].update(kw)
     await ocr_train_push()
-
 
 async def ocr_train_exec(argv, log_path):
     with open(log_path, 'wb') as log:
@@ -6384,7 +7525,6 @@ async def ocr_train_exec(argv, log_path):
         raise Exception(
             f'{os.path.basename(argv[0])} exited {rc}: '
             f"{tail.decode('utf-8', 'replace').strip()}")
-
 
 async def ocr_train_pipeline(run):
     root = ocr_train_root()
@@ -6412,8 +7552,6 @@ async def ocr_train_pipeline(run):
                     rows.append(row)
         if not rows:
             raise Exception('no corrected rows for the selected pages')
-        # Deterministic split: every Nth row is held out for validation, so
-        # eval CE before/after measures generalization, not memorization.
         train_rows = [r for i, r in enumerate(rows)
                       if len(rows) < 5 or i % OCR_TRAIN_EVAL_HOLDOUT != 0]
         eval_rows = [r for i, r in enumerate(rows)
@@ -6488,7 +7626,6 @@ async def ocr_train_pipeline(run):
     finally:
         OCR_TRAIN['task'] = None
 
-
 def ocr_train_adapters():
     adapters_dir = os.path.join(ocr_train_root(), 'adapters')
     out = []
@@ -6520,9 +7657,7 @@ def ocr_train_adapters():
         out.append(entry)
     return out
 
-
 _OCR_MODELS_CACHE = {'at': 0.0, 'ids': None}
-
 
 def ocr_train_models():
     if time.time() - _OCR_MODELS_CACHE['at'] < 30:
@@ -6539,7 +7674,6 @@ def ocr_train_models():
     _OCR_MODELS_CACHE.update(at=time.time(), ids=ids)
     return ids
 
-
 def ocr_train_status():
     missing = ocr_train_missing()
     out = {'available': not missing, 'missing': missing,
@@ -6549,7 +7683,6 @@ def ocr_train_status():
            'run': ocr_train_run_view(),
            'adapters': ocr_train_adapters() if DATA_DIR else []}
     return _json_response(200, out)
-
 
 async def http_handler(connection, request):
     """Called by websockets for every request. Return Response to handle as HTTP, or None to proceed as WebSocket."""
@@ -6574,6 +7707,15 @@ async def http_handler(connection, request):
     if path == '/ocr-train/status':
         return await asyncio.to_thread(ocr_train_status)
 
+    if path.startswith('/n5/room/'):
+        return n5_room_http(path)
+
+    if path.startswith('/interactive/room/'):
+        return interactive_room_http(path)
+
+    if path.startswith('/interactive/artifact/'):
+        return interactive_artifact_http(request.path)
+
     if path == '/_health':
         return _response(200, b"ok", 'text/plain', NO_STORE, CORS_ANY)
 
@@ -6581,10 +7723,6 @@ async def http_handler(connection, request):
         body = json.dumps({"voices": await voices_cached()}).encode()
         return _response(200, body, 'application/json', NO_STORE, CORS_ANY)
 
-    # Safe mode is the way back into a page a patch broke: the cookie makes
-    # this browser see store copies of every static file and no client
-    # patches, so the Code tab is always reachable to switch the culprit
-    # off. It is per browser and touches nothing on the server.
     if path in ('/safe-mode', '/safe-mode/off'):
         on = path == '/safe-mode'
         query = request.path.split('?', 1)[1] if '?' in request.path else ''
@@ -6626,8 +7764,6 @@ async def http_handler(connection, request):
 
     content_type, _ = mimetypes.guess_type(str(file_path))
     content_type = content_type or 'application/octet-stream'
-    # Python's mimetypes table lacks wasm on some platforms, and
-    # WebAssembly.instantiateStreaming refuses anything else.
     if file_path.suffix == '.wasm':
         content_type = 'application/wasm'
     patched = (code_overlay().get('static/' + file_path.relative_to(root).as_posix())
@@ -6643,8 +7779,6 @@ async def http_handler(connection, request):
             304, "Not Modified",
             websockets.datastructures.Headers([('ETag', etag), CORS_ANY]), b"")
 
-    # The offline worker lives under /ocr-web/ but must control the
-    # /ocr-full-wgpu navigation, which needs an explicit scope grant.
     scope = [('Service-Worker-Allowed', '/')] if path == '/ocr-web/sw.js' else []
     print(f"[STATIC] {path} ({content_type}, {len(body)} bytes)")
     return _response(200, body, content_type, CORS_ANY, ('ETag', etag), *scope)
@@ -6719,10 +7853,6 @@ async def ocr_ws_handler(websocket):
     try:
         async for message in websocket:
             if isinstance(message, bytes):
-                # An oversize upload latches until the next begin: silently
-                # buffering the chunks that arrive after the rejection would
-                # hand the upstream the tail of a JPEG and read back as an
-                # undecodable-image error instead of the size limit.
                 if oversize:
                     continue
                 if len(buf) + len(message) > OCR_STREAM_MAX_BYTES:
@@ -6866,9 +7996,6 @@ async def ocr_ws_handler(websocket):
                         with open(path, 'wb') as f:
                             f.write(data)
                     await asyncio.to_thread(write_page)
-                # The elements sidecar is what lets a stored document reopen
-                # with its regions; written once, from the run that produced
-                # the model text being corrected.
                 el_path = os.path.join(pages_dir, sha + '.elements.json')
                 if (run_complete and last_elements is not None
                         and not os.path.exists(el_path)):
@@ -7050,6 +8177,527 @@ async def code_handler(ws, token):
     except websockets.exceptions.ConnectionClosed:
         pass
 
+N5_HOST_TOKEN = os.environ.get('PORTAL_N5_HOST_TOKEN', '')
+N5_ALLOW_LOOPBACK = os.environ.get('PORTAL_N5_ALLOW_LOOPBACK') == '1'
+_N5_TAILNET_SUFFIXES = ('.ts.net',)
+_N5_MUTATING_TYPES = frozenset({
+    'press', 'connect', 'disconnect', 'move_session', 'pty_input', 'set_body',
+    'spawn', 'remove', 'move_card', 'rename',
+})
+_N5_TAILNET_V4 = ipaddress.ip_network('100.64.0.0/10')
+_N5_TAILNET_V6 = ipaddress.ip_network('fd7a:115c:a1e0::/48')
+
+
+def validate_n5_ws_url(raw_url, allow_loopback=None):
+    """Tailnet-only SSRF validator for room-attached N5 WebSocket bridges.
+    Returns (ok, normalized_url_or_reason)."""
+    if allow_loopback is None:
+        allow_loopback = N5_ALLOW_LOOPBACK
+    text = str(raw_url or '').strip()
+    if not text:
+        return False, 'empty ws_url'
+    parsed = urlparse(text)
+    if parsed.scheme not in ('ws', 'wss'):
+        return False, f'unsupported scheme {parsed.scheme!r}; expected ws or wss'
+    if parsed.username or parsed.password:
+        return False, 'credentials in ws_url are forbidden'
+    host = (parsed.hostname or '').strip().lower()
+    if not host or host in ('0.0.0.0', '::'):
+        return False, 'empty or unspecified host'
+    if host == 'localhost':
+        if allow_loopback:
+            return True, text
+        return False, 'loopback ws_url is disabled'
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.is_loopback:
+            if allow_loopback:
+                return True, text
+            return False, 'loopback ws_url is disabled'
+        if (ip.version == 4 and ip in _N5_TAILNET_V4) or (ip.version == 6 and ip in _N5_TAILNET_V6):
+            return True, text
+        return False, f'non-tailnet IP {host} is blocked'
+    if any(host.endswith(sfx) and len(host) > len(sfx) for sfx in _N5_TAILNET_SUFFIXES):
+        return True, text
+    return False, f'host {host!r} is outside the tailnet allowlist'
+
+
+def validate_n5_embed_url(raw_url, allow_loopback=None):
+    """Validates an optional Garden /n5?embed=1 URL for Portal iframe projection."""
+    if allow_loopback is None:
+        allow_loopback = N5_ALLOW_LOOPBACK
+    text = str(raw_url or '').strip()
+    if not text:
+        return True, ''
+    if text.startswith('/'):
+        if text.startswith('//'):
+            return False, 'protocol-relative embed_url is forbidden'
+        return True, text
+    parsed = urlparse(text)
+    if parsed.scheme not in ('http', 'https'):
+        return False, f'unsupported embed scheme {parsed.scheme!r}'
+    if parsed.username or parsed.password:
+        return False, 'credentials in embed_url are forbidden'
+    host = (parsed.hostname or '').strip().lower()
+    if not host or host in ('0.0.0.0', '::'):
+        return False, 'empty or unspecified embed host'
+    if host == 'localhost':
+        return (True, text) if allow_loopback else (False, 'loopback embed_url is disabled')
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.is_loopback:
+            return (True, text) if allow_loopback else (False, 'loopback embed_url is disabled')
+        if (ip.version == 4 and ip in _N5_TAILNET_V4) or (ip.version == 6 and ip in _N5_TAILNET_V6):
+            return True, text
+        return False, f'non-tailnet embed IP {host} is blocked'
+    if any(host.endswith(sfx) and len(host) > len(sfx) for sfx in _N5_TAILNET_SUFFIXES):
+        return True, text
+    return False, f'embed host {host!r} is outside the tailnet allowlist'
+
+
+def _n5_host_authorized(ws, token):
+    if N5_HOST_TOKEN:
+        return hmac.compare_digest(str(token or ''), N5_HOST_TOKEN)
+    return admin_peer_ok(ws) and admin_token_ok(token)
+
+
+def room_n5_public_view(room):
+    """Public metadata for GET /n5/room/<room> (never exposes ws_url or grant_token)."""
+    cfg = room.n5
+    if not cfg:
+        return {
+            'room': room.name,
+            'attached': False,
+            'host': None,
+            'group': None,
+            'embed_url': '',
+            'ws_lane': False,
+            'readonly': True,
+            'requires_grant': False,
+            'attached_at': None,
+        }
+    return {
+        'room': room.name,
+        'attached': True,
+        'host': cfg.get('host') or '',
+        'group': cfg.get('group') or '',
+        'embed_url': cfg.get('embed_url') or '',
+        'ws_lane': bool(cfg.get('ws_url')),
+        'readonly': bool(cfg.get('readonly', True)),
+        'requires_grant': bool(cfg.get('grant_token')),
+        'attached_at': cfg.get('attached_at'),
+    }
+
+
+def n5_room_http(path):
+    raw_name = unquote(path[len('/n5/room/'):]).strip('/')
+    if not raw_name or '/' in raw_name or len(raw_name) > 120:
+        return _json_response(400, {'error': 'invalid room name'})
+    room = ROOMS.get(raw_name)
+    if room is None:
+        return _json_response(200, {
+            'room': raw_name,
+            'attached': False,
+            'host': None,
+            'group': None,
+            'embed_url': '',
+            'ws_lane': False,
+            'readonly': True,
+            'requires_grant': False,
+            'attached_at': None,
+        })
+    return _json_response(200, room_n5_public_view(room))
+
+
+def _with_group_param(ws_url, group):
+    if not group:
+        return ws_url
+    parsed = urlparse(ws_url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    qs['group'] = [group]
+    new_query = urlencode(qs, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
+
+
+async def _n5_host_control(ws, room, token):
+    if not _n5_host_authorized(ws, token):
+        await ws.send(json.dumps({
+            'type': 'error',
+            'code': 'unauthorized',
+            'message': 'host control requires loopback admin or PORTAL_N5_HOST_TOKEN',
+        }))
+        await ws.close(4401, 'unauthorized')
+        return
+    await ws.send(json.dumps({'type': 'n5_status', **room_n5_public_view(room)}))
+    try:
+        async for raw in ws:
+            if not isinstance(raw, str):
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                await ws.send(json.dumps({'type': 'error', 'code': 'bad_json', 'message': 'invalid JSON'}))
+                continue
+            mtype = msg.get('type')
+            if mtype == 'n5_attach':
+                host = str(msg.get('host') or '').strip()[:120]
+                group = str(msg.get('group') or '').strip()[:120]
+                ws_url = str(msg.get('ws_url') or '').strip()
+                embed_url = str(msg.get('embed_url') or '').strip()
+                readonly = bool(msg.get('readonly', True))
+                if not ws_url and not embed_url:
+                    await ws.send(json.dumps({
+                        'type': 'error',
+                        'code': 'invalid_attach',
+                        'message': 'attach requires ws_url and/or embed_url',
+                    }))
+                    continue
+                if ws_url:
+                    ok_ws, res_ws = validate_n5_ws_url(ws_url)
+                    if not ok_ws:
+                        await ws.send(json.dumps({'type': 'error', 'code': 'ssrf_blocked', 'message': res_ws}))
+                        continue
+                    ws_url = res_ws
+                ok_emb, res_emb = validate_n5_embed_url(embed_url)
+                if not ok_emb:
+                    await ws.send(json.dumps({'type': 'error', 'code': 'invalid_embed_url', 'message': res_emb}))
+                    continue
+                embed_url = res_emb
+                req_grant = msg.get('grant_token')
+                if req_grant is False:
+                    grant_token = ''
+                elif isinstance(req_grant, str) and req_grant.strip():
+                    grant_token = req_grant.strip()
+                else:
+                    grant_token = f'n5g_{secrets.token_urlsafe(24)}'
+                room.n5 = {
+                    'host': host,
+                    'group': group,
+                    'ws_url': ws_url,
+                    'embed_url': embed_url,
+                    'grant_token': grant_token,
+                    'readonly': readonly,
+                    'attached_at': time.time(),
+                }
+                room.last_activity = time.time()
+                await ws.send(json.dumps({
+                    'type': 'n5_attached',
+                    **room_n5_public_view(room),
+                    'grant_token': grant_token,
+                }))
+            elif mtype == 'n5_detach':
+                room.n5 = None
+                for client_ws in list(room.n5_clients):
+                    try:
+                        await client_ws.close(1000, 'n5 detached')
+                    except Exception:
+                        pass
+                room.n5_clients.clear()
+                await ws.send(json.dumps({'type': 'n5_detached', 'room': room.name}))
+            elif mtype == 'n5_status':
+                await ws.send(json.dumps({'type': 'n5_status', **room_n5_public_view(room)}))
+            else:
+                await ws.send(json.dumps({
+                    'type': 'error',
+                    'code': 'unknown_op',
+                    'message': f'unknown n5 host command {mtype!r}',
+                }))
+    except websockets.exceptions.ConnectionClosed:
+        pass
+
+
+async def n5_ws_handler(ws, room, token='', role='client'):
+    """Room-scoped N5 WebSocket lane (`?intent=n5&room=<room>&token=<grant>`).
+    Uses N5's `type` frame envelope (separate from Portal's closed `t` vocabulary)."""
+    if role == 'host':
+        await _n5_host_control(ws, room, token)
+        return
+
+    cfg = room.n5
+    if not cfg:
+        await ws.send(json.dumps({
+            'type': 'error',
+            'code': 'not_attached',
+            'message': f'room {room.name!r} has no attached N5 pane',
+        }))
+        await ws.close(4404, 'n5 not attached')
+        return
+
+    expected_grant = cfg.get('grant_token') or ''
+    if expected_grant and not hmac.compare_digest(str(token or ''), expected_grant):
+        await ws.send(json.dumps({
+            'type': 'error',
+            'code': 'unauthorized',
+            'message': 'valid n5 room grant required',
+        }))
+        await ws.close(4401, 'unauthorized')
+        return
+
+    ws_url = cfg.get('ws_url') or ''
+    readonly = bool(cfg.get('readonly', True))
+    group = cfg.get('group') or ''
+
+    room.n5_clients.add(ws)
+    room.last_activity = time.time()
+    try:
+        if not ws_url:
+            await ws.send(json.dumps({'type': 'n5_meta', **room_n5_public_view(room)}))
+            async for _ in ws:
+                pass
+            return
+
+        target_url = _with_group_param(ws_url, group)
+        ssl_arg = SSL_CTX if target_url.startswith('wss://') else None
+        try:
+            async with ws_connect(target_url, ssl=ssl_arg, open_timeout=8) as upstream_ws:
+                async def pump_upstream():
+                    async for frame in upstream_ws:
+                        await ws.send(frame)
+
+                async def pump_client():
+                    async for frame in ws:
+                        if isinstance(frame, str):
+                            try:
+                                parsed = json.loads(frame)
+                            except ValueError:
+                                await ws.send(json.dumps({
+                                    'type': 'error',
+                                    'code': 'bad_json',
+                                    'message': 'expected JSON N5 frame',
+                                }))
+                                continue
+                            mtype = parsed.get('type') if isinstance(parsed, dict) else None
+                            if readonly and mtype in _N5_MUTATING_TYPES:
+                                await ws.send(json.dumps({
+                                    'type': 'error',
+                                    'code': 'readonly',
+                                    'message': f'action {mtype!r} blocked: N5 room pane is read-only',
+                                }))
+                                continue
+                        await upstream_ws.send(frame)
+
+                t_up = asyncio.create_task(pump_upstream())
+                t_cl = asyncio.create_task(pump_client())
+                done, pending = await asyncio.wait({t_up, t_cl}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    try:
+                        task.result()
+                    except websockets.exceptions.ConnectionClosed:
+                        pass
+        except Exception as exc:
+            try:
+                await ws.send(json.dumps({
+                    'type': 'error',
+                    'code': 'upstream_error',
+                    'message': f'N5 upstream failed: {exc}',
+                }))
+            except Exception:
+                pass
+            await ws.close(1011, 'upstream error')
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        room.n5_clients.discard(ws)
+
+
+def _interactive_token_ok(token):
+    if not INTERACTIVE_TOKEN:
+        return True
+    return hmac.compare_digest(str(token or ''), INTERACTIVE_TOKEN)
+
+
+def interactive_room_http(path):
+    raw_name = unquote(path[len('/interactive/room/'):]).strip('/')
+    room = ROOMS.get(raw_name)
+    if room is None:
+        body = json.dumps({
+            'room': raw_name, 'active': False, 'peers': [], 'adapters': [],
+            'has_agent': False, 'has_capture': False, 'artifacts': [],
+        }).encode()
+        return _response(200, body, 'application/json', NO_STORE, CORS_ANY)
+    hub = room.interactive
+    peers = hub.peer_list()
+    body = json.dumps({
+        'room': room.name,
+        'active': bool(peers),
+        'peers': peers,
+        'adapters': sorted(hub.contexts.keys()),
+        'has_agent': any(p['role'] == 'agent' for p in peers),
+        'has_capture': any(p['role'] == 'capture' for p in peers),
+        'artifacts': [
+            {k: v for k, v in a.items() if k != 'path'}
+            for a in hub.artifacts.values() if a.get('ready')
+        ],
+    }).encode()
+    return _response(200, body, 'application/json', NO_STORE, CORS_ANY)
+
+
+def interactive_artifact_http(full_path):
+    parsed = urlparse(full_path)
+    q = parse_qs(parsed.query)
+    token = (q.get('token') or [''])[0]
+    if not _interactive_token_ok(token):
+        return _response(401, b'unauthorized', 'text/plain', NO_STORE, CORS_ANY)
+    rest = parsed.path[len('/interactive/artifact/'):].strip('/')
+    parts = rest.split('/', 1)
+    if len(parts) != 2:
+        return _response(404, b'not found', 'text/plain', NO_STORE, CORS_ANY)
+    room_name = unquote(parts[0])
+    art_id = unquote(parts[1])
+    room = ROOMS.get(room_name)
+    entry = room.interactive.artifacts.get(art_id) if room else None
+    if not entry or not entry.get('ready') or not os.path.isfile(entry['path']):
+        return _response(404, b'not found', 'text/plain', NO_STORE, CORS_ANY)
+    try:
+        with open(entry['path'], 'rb') as f:
+            data = f.read()
+    except OSError:
+        return _response(404, b'not found', 'text/plain', NO_STORE, CORS_ANY)
+    return _response(200, data, entry['mime'], NO_STORE, CORS_ANY)
+
+
+def pack_interactive_binary(header, payload):
+    head_bytes = json.dumps(header, separators=(',', ':')).encode('utf-8')
+    if len(head_bytes) > 65535:
+        raise ValueError('binary header exceeds 65535 bytes')
+    return struct.pack('>H', len(head_bytes)) + head_bytes + payload
+
+
+def unpack_interactive_binary(frame):
+    if len(frame) < 2:
+        raise ValueError('binary frame too short')
+    hlen = struct.unpack('>H', frame[:2])[0]
+    if 2 + hlen > len(frame):
+        raise ValueError('binary header truncated')
+    header = json.loads(frame[2:2 + hlen].decode('utf-8'))
+    if not isinstance(header, dict):
+        raise ValueError('binary header must be JSON object')
+    return header, frame[2 + hlen:]
+
+
+async def interactive_ws_handler(ws, room, token, role, peer_id):
+    if not _interactive_token_ok(token):
+        await ws.send(json.dumps({'v': 1, 't': 'error', 'code': 'unauthorized', 'message': 'valid interactive token required'}))
+        await ws.close(4401, 'unauthorized')
+        return
+    if role not in INTERACTIVE_ROLES:
+        await ws.send(json.dumps({'v': 1, 't': 'error', 'code': 'bad_role', 'message': f'invalid role {role!r}'}))
+        await ws.close(4400, 'bad role')
+        return
+
+    hub = room.interactive
+    pid = (peer_id or '').strip()[:80] or f'{role}-{secrets.token_hex(4)}'
+    old = hub.peers.get(pid)
+    if old is not None:
+        hub.peers.pop(pid, None)
+        await old.close(4409, 'replaced')
+
+    peer = _InteractivePeer(pid, role, ws)
+    hub.peers[pid] = peer
+    room.last_activity = time.time()
+
+    peer.enqueue(json.dumps(hub.snapshot(), separators=(',', ':')), ephemeral=False)
+    join_msg = json.dumps({
+        'v': 1, 't': 'peer.join', 'seq': hub.next_seq(),
+        'ts': int(time.time() * 1000), 'from': pid, 'role': role,
+        'd': {'peer': pid, 'role': role},
+    }, separators=(',', ':'))
+    hub.fanout(pid, join_msg, ephemeral=False)
+
+    try:
+        async for raw in ws:
+            room.last_activity = time.time()
+            now_ms = int(time.time() * 1000)
+            if isinstance(raw, bytes):
+                try:
+                    header, payload = unpack_interactive_binary(raw)
+                except Exception as exc:
+                    peer.enqueue(json.dumps({'v': 1, 't': 'error', 'code': 'bad_binary', 'message': str(exc)}))
+                    continue
+                mtype = str(header.get('t') or '')
+                header['v'] = 1
+                header['from'] = pid
+                header['role'] = role
+                header.setdefault('ts', now_ms)
+                header['seq'] = hub.next_seq()
+                to = header.get('to')
+                if mtype == 'artifact.chunk':
+                    try:
+                        entry = hub.write_artifact_chunk(
+                            header.get('id'), header.get('name'), header.get('mime'),
+                            payload, bool(header.get('done')), reset=bool(header.get('reset')),
+                        )
+                    except Exception as exc:
+                        peer.enqueue(json.dumps({'v': 1, 't': 'error', 'code': 'artifact_error', 'message': str(exc)}))
+                        continue
+                    if entry.get('ready'):
+                        ready_msg = json.dumps({
+                            'v': 1, 't': 'artifact.ready', 'seq': hub.next_seq(),
+                            'ts': now_ms, 'from': pid, 'role': role,
+                            'd': {k: v for k, v in entry.items() if k != 'path'},
+                        }, separators=(',', ':'))
+                        hub.fanout(pid, ready_msg, to=to, ephemeral=False)
+                        peer.enqueue(ready_msg, ephemeral=False)
+                    continue
+                packed = pack_interactive_binary(header, payload)
+                hub.fanout(pid, packed, to=to, ephemeral=(mtype in INTERACTIVE_EPHEMERAL_TYPES))
+                continue
+
+            try:
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    raise ValueError('expected JSON object')
+            except Exception:
+                peer.enqueue(json.dumps({'v': 1, 't': 'error', 'code': 'bad_json', 'message': 'expected JSON object'}))
+                continue
+
+            mtype = str(msg.get('t') or '')
+            if not mtype:
+                continue
+            msg['v'] = 1
+            msg['from'] = pid
+            msg['role'] = role
+            msg.setdefault('ts', now_ms)
+            msg['seq'] = hub.next_seq()
+            d = msg.get('d') if isinstance(msg.get('d'), dict) else {}
+
+            if mtype == 'audio.streams':
+                hub.streams = d.get('streams') if isinstance(d.get('streams'), list) else []
+            elif mtype == 'adapter.context':
+                key = str(d.get('adapter') or pid)
+                hub.contexts[key] = {**d, 'from': pid, 'ts': msg['ts']}
+            elif mtype == 'agent.status':
+                hub.agent_status = d
+            elif mtype == 'session.meta':
+                hub.session_meta = d
+
+            ephemeral = mtype in INTERACTIVE_EPHEMERAL_TYPES
+            if not ephemeral:
+                hub.recent.append(msg)
+            out = json.dumps(msg, separators=(',', ':'))
+            hub.fanout(pid, out, to=msg.get('to'), ephemeral=ephemeral)
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        if hub.peers.get(pid) is peer:
+            hub.peers.pop(pid, None)
+            leave_msg = json.dumps({
+                'v': 1, 't': 'peer.leave', 'seq': hub.next_seq(),
+                'ts': int(time.time() * 1000), 'from': pid, 'role': role,
+                'd': {'peer': pid, 'role': role},
+            }, separators=(',', ':'))
+            hub.fanout(pid, leave_msg, ephemeral=False)
+        await peer.close()
+
+
 async def ws_handler(websocket):
     path = websocket.request.path if websocket.request else '/'
     q = parse_qs(urlparse(path).query)
@@ -7063,13 +8711,23 @@ async def ws_handler(websocket):
         return
     if intent == 'audio':
         listen = (q.get('listen') or [''])[0] == '1'
-        await audio_handler(websocket, get_room(room_name), listen)
+        codec = 'opus' if (q.get('codec') or [''])[0] == 'opus' else 'pcm16'
+        await audio_handler(websocket, get_room(room_name), listen, codec=codec)
         return
     if intent in ('admin', 'code'):
         await (admin_handler if intent == 'admin' else code_handler)(websocket, token)
         return
     if intent == 'ocr':
         await ocr_ws_handler(websocket)
+        return
+    if intent == 'n5':
+        role = (q.get('role') or ['client'])[0]
+        await n5_ws_handler(websocket, get_room(room_name), token, role)
+        return
+    if intent == 'interactive':
+        role = (q.get('role') or ['ui'])[0]
+        peer_id = (q.get('peer') or [''])[0]
+        await interactive_ws_handler(websocket, get_room(room_name), token, role, peer_id)
         return
 
     warn('WS', f"Session connected from {websocket.remote_address}")
@@ -7109,9 +8767,6 @@ async def main():
         process_request=http_handler,
         ping_interval=20,
         ping_timeout=60,
-        # A read_bytes result is one JSON frame carrying a whole file in
-        # base64: the cap must clear MAX_BYTES_READ * 4/3 plus envelope,
-        # or the bridge socket dies mid-transfer on the first screenshot.
         max_size=8 * 1024 * 1024,
     ):
         print(f"Serving on http://{HOST}:{PORT}")

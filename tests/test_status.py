@@ -22,9 +22,6 @@ PRESETS = [
     {"name": "Local", "api": "openai", "host": "llm.test", "model": "m"},
 ]
 
-# The rust speaches-plus /v1/models shape: every entry carries id/object/
-# created/owned_by/root plus a task, TTS entries add voices and sample_rate,
-# loaded chat models ride the same listing with task "chat".
 AUDIO_MODELS = {
     "object": "list",
     "data": [
@@ -55,7 +52,6 @@ AUDIO_ROWS = [
     {"id": "google/gemma-3n-E4B-it", "task": "chat"},
     {"id": "silero_vad_v6", "task": "voice-activity-detection"},
 ]
-
 
 class PresetParseTest(unittest.TestCase):
     def test_valid_presets_parse_to_the_four_field_shape(self):
@@ -94,7 +90,6 @@ class PresetParseTest(unittest.TestCase):
                       'a preset the server advertises must be selectable '
                       'through t:config')
 
-
 class PresetDefaultsTest(unittest.IsolatedAsyncioTestCase):
     async def get_defaults(self, portal):
         status, body = await http_get(portal.port, '/portal-defaults.js')
@@ -117,10 +112,6 @@ class PresetDefaultsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc['presets'], [])
 
     async def test_the_page_id_rides_the_defaults_and_the_bridge_frame(self):
-        # A tab loaded before a deploy holds the old id in its defaults
-        # script; the bridge frame that opens every connect carries the
-        # running server's. The client reloads when they disagree, so the
-        # two must actually match on a healthy server.
         async with PortalServer() as portal:
             doc = await self.get_defaults(portal)
             ws = await portal.connect('realtime', 'pg1')
@@ -129,7 +120,6 @@ class PresetDefaultsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frame['t'], 'bridge')
         self.assertEqual(frame['page'], doc['page'])
         self.assertEqual(doc['page'], server.PAGE_ID)
-
 
 class StatusCase(fakes.AgentCase):
     ENV = dict(AGENT_KEY=SECRET,
@@ -148,7 +138,6 @@ class StatusCase(fakes.AgentCase):
         while isinstance(raw, bytes):
             raw = await asyncio.wait_for(ws.recv(), 5.0)
         return raw, json.loads(raw)
-
 
 class ServerStatusTest(StatusCase):
     async def test_the_full_snapshot_lands_on_the_asking_socket_only(self):
@@ -262,7 +251,6 @@ class ServerStatusTest(StatusCase):
                          'sk-custom-secret')
         self.assertNotIn('sk-custom-secret', raw)
         self.assertNotIn(SECRET, raw)
-
 
 if __name__ == '__main__':
     unittest.main()

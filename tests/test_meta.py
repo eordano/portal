@@ -15,7 +15,6 @@ from fakes import (TURN_DONE, REPLY, WHOLE, PortalServer,
 import server
 import trajectory
 
-
 class MetaCase(fakes.AgentCase):
     ENV = dict(SPEAK_MIN_CHARS=10, META_ON=True)
     CODE = False
@@ -47,7 +46,6 @@ class MetaCase(fakes.AgentCase):
             await chat.close()
         return frames, speaches.events
 
-
 class MetaToolsTest(MetaCase):
     async def test_say_is_broadcast_and_voiced_and_offered_alongside(self):
         self.fake.push_sse(tool_stream([("c1", "say", {"text": "Hello there."})],
@@ -69,6 +67,20 @@ class MetaToolsTest(MetaCase):
         system = self.fake.requests[0]['payload']['messages'][0]['content']
         self.assertIn('end_turn', system)
         self.assertIn('working log', system)
+
+    async def test_multi_sentence_say_is_voiced_as_one_synthesis_item(self):
+        line = ("Done — I set a reminder for 8 p.m. Uruguay time. "
+                "Anything else?")
+        self.fake.push_sse(tool_stream([("c1", "end_turn", {"text": line})]))
+        frames, events = await self.run_turn('me-single')
+
+        self.assertNotIn('chat_err', kinds(frames))
+        self.assertEqual(says(frames), [line])
+        self.assertEqual(spoken_texts(events), [line])
+        self.assertEqual(
+            [e['type'] for e in events if e['type'] != 'session.update'],
+            ['conversation.item.create', 'response.create'],
+        )
 
     async def test_plain_deltas_are_never_voiced_in_meta_mode(self):
         thinking = ("This is a long working log line. It would have been cut "
@@ -97,8 +109,6 @@ class MetaToolsTest(MetaCase):
                         "the final frame must carry the trajectory tag a "
                         "thumb would label")
         self.assertEqual(spoken_texts(events), ["Starting now.", "All done."])
-        # The history stays valid for the backend: every tool call has its
-        # result, end_turn included.
         history = server.ROOMS['me3'].history
         self.assertEqual([m['role'] for m in history],
                          ['user', 'assistant', 'tool',
@@ -147,7 +157,6 @@ class MetaToolsTest(MetaCase):
         self.assertEqual(''.join(spoken_texts(events)), WHOLE,
                          'with meta off the streamed deltas are what is spoken')
 
-
 class MetaEdgeTest(MetaCase):
     async def test_end_turn_with_no_say_still_voices_and_renders_the_log(self):
         self.fake.push_sse(tool_stream([("c1", "end_turn", {})],
@@ -160,7 +169,6 @@ class MetaEdgeTest(MetaCase):
                          'nothing was voiced yet, so the client must render '
                          'and keep this turn')
         self.assertEqual(''.join(spoken_texts(events)), "All the checks pass.")
-
 
 class MetaBridgeTest(MetaCase):
     async def test_meta_tools_ride_alongside_bridge_tools(self):
@@ -203,7 +211,6 @@ class MetaBridgeTest(MetaCase):
         self.assertEqual(sans_tag(frames[-1]), {"t": "chat_final",
                                       "text": "Reading now.", "spoken": True})
 
-
 class FeedbackTest(MetaCase):
     def use_store(self):
         tmp = tempfile.TemporaryDirectory()
@@ -213,8 +220,6 @@ class FeedbackTest(MetaCase):
         self.addCleanup(store.stop)
 
     async def rejoin_until_verdict(self, portal, room):
-        # The final and feedback records are fire-and-forget, so the rejoin
-        # polls until the replay carries the verdict.
         deadline = asyncio.get_running_loop().time() + 3.0
         while True:
             joiner = await open_chat(portal, room)
@@ -444,7 +449,6 @@ class FeedbackTest(MetaCase):
             'rejects unknown message fields, so a stamped final must reach '
             'the wire as a tag-free copy')
 
-
 class MetaAnthropicTest(MetaCase):
     async def test_a_follow_up_turn_folds_into_the_tool_result_message(self):
         self.fake.push_sse(anthropic_stream(
@@ -473,7 +477,6 @@ class MetaAnthropicTest(MetaCase):
                          ['tool_result', 'tool_result', 'text'])
         self.assertEqual(msgs[-1]['content'][-1],
                          {"type": "text", "text": "and now?"})
-
 
 class MetaHistoryBudgetTest(MetaCase):
     """PORTAL_TOOL_HISTORY_BYTES: each step re-uploads the whole history, so
@@ -575,7 +578,6 @@ class MetaHistoryBudgetTest(MetaCase):
             self.anthropic_tool_contents(self.fake.requests[4]['payload']),
             [self.STUB, self.STUB, self.BIG, self.BIG])
 
-
 class SilentEndTest(MetaCase):
     """A turn must reach the user: end_turn before any say or text is
     refused once, and a second silent end falls through to a tool-free
@@ -661,7 +663,6 @@ class SilentEndTest(MetaCase):
         self.assertNotIn('chat_err', kinds(frames))
         self.assertEqual(fakes.tool_results(frames, 'end_turn')[0]['ok'], True)
         self.assertEqual(frames[-1]['text'], 'Noted.')
-
 
 class TuneVoiceTest(MetaCase):
     @staticmethod
@@ -801,7 +802,6 @@ class TuneVoiceTest(MetaCase):
             await audio.close()
             await chat.close()
 
-
 class DiscardDeltaTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_meta_retry_keeps_committed_say_audio(self):
         room = server.Room('r')
@@ -819,11 +819,9 @@ class DiscardDeltaTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(room.speak_q.qsize(), 0)
         self.assertTrue(room.speak_first)
 
-
 READ_TOOL = [{"name": "read_file", "description": "read",
               "input_schema": {"type": "object",
                                "properties": {"path": {"type": "string"}}}}]
-
 
 class SpawnAgentsTest(MetaCase):
     """spawn_agents: parallel children on the room's read-only tools, each
@@ -922,10 +920,8 @@ class SpawnAgentsTest(MetaCase):
         self.assertNotIn('spawn_agents',
                          self.fake.requests[0]['payload']['messages'][0]['content'])
 
-
 if __name__ == '__main__':
     unittest.main()
-
 
 class BargeInTest(MetaCase):
     """Speaking over a running answer cuts it: the upstream stream is
@@ -956,8 +952,6 @@ class BargeInTest(MetaCase):
                 audio = await self.open_audio(portal, speaches, 'bi1')
                 await chat.send(json.dumps({"t": "chat", "text": "tell me everything"}))
                 await asyncio.get_running_loop().run_in_executor(None, started.wait, 5.0)
-                # The first words of a partial are the confirmation; the cut
-                # must land before the utterance completes.
                 await speaches.send({"type": "input_audio_buffer.partial_transcription",
                                      "item_id": "item_user_1", "text": "actually"})
                 frames = await collect_until_any(chat, {'chat_cut'}, timeout=10.0)
@@ -984,7 +978,6 @@ class BargeInTest(MetaCase):
         self.assertIn("Let me think about that\n[cut off here: the user spoke]",
                       [m.get('content') for m in history if m.get('role') == 'assistant'])
         self.assertEqual(seen["calls"], 2)
-
 
 class TextRecoveryTest(MetaCase):
     """Calls the upstream leaks as text -- unterminated, repeated, or with
@@ -1021,7 +1014,6 @@ class TextRecoveryTest(MetaCase):
         self.assertEqual(frames[-1]['t'], 'chat_err')
         self.assertIn('not eligible', frames[-1]['diagnostic']['validation_error'])
 
-
 class RepeatedLineTest(MetaCase):
     """Each line is heard once. A model that re-sends its say after the
     "spoken" result (observed live: the second turn of every session on
@@ -1048,7 +1040,6 @@ class RepeatedLineTest(MetaCase):
         history = server.ROOMS['rep1'].history
         self.assertEqual(history[-2], {"role": "tool", "tool_call_id": "c2",
                                        "content": "already said this turn"})
-        # A joining client sees the line once too, and the record holds it once.
         self.assertEqual([i['text'] for i in server.visible_history(history)
                           if i.get('say')], [line])
         self.assertEqual([c.args[3] for c in recorded.await_args_list
@@ -1085,8 +1076,493 @@ class RepeatedLineTest(MetaCase):
                           for r in fakes.tool_results(frames, 'say')][1], (False, why))
         self.assertEqual([(r['ok'], r['preview'])
                           for r in fakes.tool_results(frames, 'now')], [(False, why)])
-        # One result per call, so the history stays valid for the next turn.
         history = server.ROOMS['rep3'].history
         self.assertEqual([m.get('tool_call_id') for m in history if m['role'] == 'tool'],
                          ['c1', 'c2', 'c3', 'c4'])
         self.assertEqual(history[-1]['content'], why)
+
+    FIRST = ("There are 13 Claude Code sessions open. Ten are idle, three are "
+             "busy: panes 6.1 and 12.1 in workspaces, and 11.1 in dcl-one. "
+             "Five sit in dcl-one, the rest in workspaces.")
+    AGAIN = ("13 Claude Code sessions: 10 idle, 3 busy (6.1 and 12.1 in "
+             "workspaces, 11.1 in dcl-one). Pane 9.2 is just a bash shell, "
+             "not a session.")
+
+    async def test_the_answer_in_other_words_is_not_given_twice(self):
+        self.fake.push_sse(tool_stream([("c1", "say", {"text": self.FIRST})]))
+        self.fake.push_sse(tool_stream([("c2", "end_turn", {"text": self.AGAIN})]))
+        frames, events = await self.run_turn('rep4')
+        self.assertNotIn('chat_err', kinds(frames))
+        self.assertEqual(says(frames), [self.FIRST])
+        self.assertEqual(''.join(spoken_texts(events)), self.FIRST)
+        self.assertEqual([(r['ok'], r['preview'])
+                          for r in fakes.tool_results(frames, 'end_turn')],
+                         [(True, 'already said, ended')])
+        history = server.ROOMS['rep4'].history
+        self.assertEqual([i['text'] for i in server.visible_history(history)
+                          if i.get('say')], [self.FIRST])
+
+    async def test_a_similar_line_after_a_tool_result_is_heard(self):
+        self.fake.push_sse(tool_stream([("c1", "say", {"text": self.FIRST})]))
+        self.fake.push_sse(tool_stream([("c2", "now", {})]))
+        self.fake.push_sse(tool_stream([("c3", "end_turn", {"text": self.AGAIN})]))
+        frames, events = await self.run_turn('rep5')
+        self.assertNotIn('chat_err', kinds(frames))
+        self.assertEqual(says(frames), [self.FIRST, self.AGAIN])
+        self.assertEqual(''.join(spoken_texts(events)), self.FIRST + self.AGAIN)
+
+    async def test_a_call_written_twice_runs_once_and_a_same_result_is_named(self):
+        read = {"path": "a.txt"}
+        self.fake.push_sse(tool_stream([("c1", "read_file", read),
+                                        ("c2", "read_file", read)]))
+        self.fake.push_sse(tool_stream([("c3", "read_file", read)]))
+        self.fake.push_sse(tool_stream([("c4", "say", {"text": "Read it."}),
+                                        ("c5", "end_turn", {})]))
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, 'rep6')
+            bridge = await attach_bridge(
+                portal, 'rep6', chat,
+                tools=[{"name": "read_file", "description": "read",
+                        "input_schema": {"type": "object", "properties": {
+                            "path": {"type": "string"}}}}])
+            audio = await self.open_audio(portal, speaches, 'rep6')
+            await chat.send(json.dumps({"t": "chat", "text": "hi"}))
+            calls = await serve_tool_calls(bridge, 2)
+            frames = await collect_until_any(chat, TURN_DONE)
+            await fakes.drain_for(audio, 1.0)
+            await audio.close()
+            await bridge.close()
+            await chat.close()
+        self.assertNotIn('chat_err', kinds(frames))
+        self.assertEqual(len(calls), 2, 'the bridge ran the first and third call only')
+        tool = {m['tool_call_id']: m['content']
+                for m in server.ROOMS['rep6'].history if m['role'] == 'tool'}
+        self.assertEqual(tool['c1'], 'file contents')
+        self.assertTrue(tool['c2'].startswith('not run again'), tool['c2'])
+        self.assertTrue(tool['c3'].startswith('Unchanged'), tool['c3'])
+
+class SpeculativeAndStreamingTtsTest(MetaCase):
+    ENV = dict(SPEAK_MIN_CHARS=10, EARLY_SAY=True, SPECULATIVE_ON=True)
+
+    async def open_audio(self, portal, speaches, room):
+        ws = await portal.connect('audio', room)
+        ev = await speaches.take()
+        self.assertEqual(ev['type'], 'session.update')
+        self.assertTrue(ev['session']['turn_detection'].get('speculative_transcription'))
+        return ws
+
+    async def test_speculative_hit_commits_tts_and_flushes_frames_and_history(self):
+        self.fake.push_sse(tool_stream([("c1", "end_turn", {"text": "It is noon."})]))
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, 'sp-hit')
+            audio = await self.open_audio(portal, speaches, 'sp-hit')
+
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_1", "transcript": "What time is it?",
+                "eou_prob": 0.9, "audio_end_ms": 900,
+            })
+            create_ev = await speaches.take_type('response.create')
+            self.assertEqual(
+                create_ev['response'],
+                {'response_id': 'portal_resp_1', 'stream_text': True, 'speculative': True},
+            )
+            await speaches.take_type('response.text.done')
+            await asyncio.sleep(0.08)
+
+            self.assertEqual(server.ROOMS['sp-hit'].history, [])
+            self.assertEqual(await fakes.drain_for(chat, 0.05), [])
+            self.assertEqual(await fakes.drain_for(audio, 0.05), [])
+
+            await speaches.send({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item_1", "transcript": "what time is it",
+            })
+            await speaches.take_type('response.commit')
+            frames = await collect_until_any(chat, TURN_DONE)
+            audio_frames = await fakes.drain_for(audio, 0.4)
+            await audio.close()
+            await chat.close()
+
+        self.assertIn({"t": "chat_user", "text": "what time is it", "images": []}, frames)
+        self.assertEqual(says(frames), ["It is noon."])
+        self.assertEqual([f['text'] for f in audio_frames if f.get('t') == 'speaking'], ["It is noon."])
+        self.assertEqual(audio_frames[-1], {"t": "speak_idle"})
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertEqual(spoken_texts(speaches.events), ["It is noon."])
+        self.assertTrue(any(m.get('role') == 'user' and m.get('content') == 'what time is it'
+                            for m in server.ROOMS['sp-hit'].history))
+
+    async def test_speculative_miss_and_speech_started_abort_without_side_effects(self):
+        self.fake.push_sse(tool_stream([
+            ("s1", "say", {"text": "Wrong speculative answer."}),
+            ("s2", "now", {}),
+        ]))
+        self.fake.push_sse(tool_stream([("r1", "end_turn", {"text": "Real answer."})]))
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, 'sp-miss')
+            audio = await self.open_audio(portal, speaches, 'sp-miss')
+
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_1", "transcript": "Set a timer for five minutes",
+                "eou_prob": 0.88, "audio_end_ms": 800,
+            })
+            await speaches.take_type('response.create')
+            await speaches.take_type('response.text.done')
+            await asyncio.sleep(0.06)
+            self.assertEqual(server.ROOMS['sp-miss'].history, [])
+
+            await speaches.send({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item_1", "transcript": "Set a timer for fifteen minutes",
+            })
+            await speaches.take_type('response.cancel')
+            frames = await collect_until_any(chat, TURN_DONE)
+            audio_frames = await fakes.drain_for(audio, 0.4)
+            await audio.close()
+            await chat.close()
+
+        self.assertEqual(says(frames), ["Real answer."])
+        self.assertEqual([f['text'] for f in audio_frames if f.get('t') == 'speaking'], ["Real answer."])
+        self.assertEqual(audio_frames[-1], {"t": "speak_idle"})
+        self.assertEqual(spoken_texts(speaches.events), ["Real answer."])
+        users = [m['content'] for m in server.ROOMS['sp-miss'].history if m.get('role') == 'user']
+        self.assertEqual(users, ["Set a timer for fifteen minutes"])
+
+    async def test_speculative_speech_started_cancels_and_leaves_queue_ready(self):
+        self.fake.push_sse(tool_stream([("s1", "end_turn", {"text": "Premature answer."})]))
+        self.fake.push_sse(tool_stream([("r1", "end_turn", {"text": "Final answer."})]))
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, 'sp-vad')
+            audio = await self.open_audio(portal, speaches, 'sp-vad')
+
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_1", "transcript": "Can you check",
+                "eou_prob": 0.85, "audio_end_ms": 700,
+            })
+            await speaches.take_type('response.create')
+            await speaches.take_type('response.text.done')
+
+            await speaches.send({"type": "input_audio_buffer.speech_started"})
+            self.assertIsNone(await speaches.quiet(0.1))
+            await asyncio.sleep(0.08)
+            self.assertEqual(server.ROOMS['sp-vad'].history, [])
+            self.assertEqual(await fakes.drain_for(chat, 0.05), [])
+
+            await speaches.send({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item_2", "transcript": "Can you check the weather tomorrow?",
+            })
+            frames = await collect_until_any(chat, TURN_DONE)
+            audio_frames = await fakes.drain_for(audio, 0.4)
+            await audio.close()
+            await chat.close()
+
+        self.assertEqual(says(frames), ["Final answer."])
+        self.assertEqual([f['text'] for f in audio_frames if f.get('t') == 'speaking'], ["Final answer."])
+        self.assertEqual(audio_frames[-1], {"t": "speak_idle"})
+        self.assertEqual(spoken_texts(speaches.events), ["Final answer."])
+
+    async def test_f01_stale_error_and_stale_done_do_not_unlock_active_stream(self):
+        async with fakes.voice(auto_done=False) as (speaches, portal):
+            audio = await self.open_audio(portal, speaches, 'py-f01')
+            room = server.ROOMS['py-f01']
+            s2 = server.open_speech_stream(room, speculative=False)
+            self.assertIsNotNone(s2)
+            s2.push("Active stream.")
+            s2.end()
+            c2 = await speaches.take_type('response.create')
+            rid2 = c2['response']['response_id']
+            self.assertTrue(rid2.startswith('portal_resp_'))
+            await speaches.take_type('response.text.done')
+            self.assertFalse(room.speak_done.is_set())
+
+            await speaches.send({"type": "error", "error": {
+                "code": "response_cancel_not_active", "message": "no active response",
+            }})
+            await speaches.send({"type": "error", "error": {
+                "code": "input_audio_buffer_commit_empty", "message": "empty buffer",
+            }})
+            await speaches.send({"type": "error", "error": {
+                "code": "invalid_request_error", "message": "stale", "event_id": "portal_rsp_999",
+            }})
+            await speaches.send({"type": "response.done", "response": {
+                "id": "portal_resp_999", "status": "cancelled",
+            }})
+            await asyncio.sleep(0.06)
+            self.assertFalse(room.speak_done.is_set())
+            self.assertIs(room.active_stream, s2)
+
+            await speaches.bracket(response_id=rid2, transcript="Active stream.")
+            await asyncio.sleep(0.06)
+            self.assertTrue(room.speak_done.is_set())
+            await audio.close()
+
+    async def test_f02_response_id_carried_on_all_stream_control_events(self):
+        async with fakes.voice(auto_done=False) as (speaches, portal):
+            audio = await self.open_audio(portal, speaches, 'py-f02')
+            room = server.ROOMS['py-f02']
+
+            s1 = server.open_speech_stream(room, speculative=True)
+            s1.push("One.")
+            c1 = await speaches.take_type('response.create')
+            rid1 = c1['response']['response_id']
+            d1 = await speaches.take_type('response.text.delta')
+            self.assertEqual(d1['response_id'], rid1)
+            s1.end()
+            td1 = await speaches.take_type('response.text.done')
+            self.assertEqual(td1['response_id'], rid1)
+            s1.cancel()
+            can1 = await speaches.take_type('response.cancel')
+            self.assertEqual(can1['response_id'], rid1)
+
+            s2 = server.open_speech_stream(room, speculative=True)
+            s2.push("Two.")
+            c2 = await speaches.take_type('response.create')
+            rid2 = c2['response']['response_id']
+            self.assertNotEqual(rid2, rid1)
+            await speaches.take_type('response.text.delta')
+            s2.end()
+            await speaches.take_type('response.text.done')
+            s2.commit()
+            cmt2 = await speaches.take_type('response.commit')
+            self.assertEqual(cmt2['response_id'], rid2)
+            self.assertTrue(cmt2['event_id'].startswith('portal_cmt_'))
+            await speaches.bracket(response_id=rid2, transcript="Two.")
+            await audio.close()
+
+    async def test_f03_path_a_speculative_create_error_recovers_live_on_hit(self):
+        self.fake.push_sse(tool_stream([("c1", "end_turn", {"text": "Recovered A."})]))
+        async with fakes.voice(auto_done=False) as (speaches, portal):
+            chat = await open_chat(portal, 'py-f03a')
+            audio = await self.open_audio(portal, speaches, 'py-f03a')
+
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_1", "transcript": "Check status",
+                "eou_prob": 0.9, "audio_end_ms": 900,
+            })
+            c1 = await speaches.take_type('response.create')
+            await speaches.take_type('response.text.done')
+            await speaches.send({"type": "error", "error": {
+                "code": "conversation_already_has_active_response",
+                "message": "rejected", "event_id": c1['event_id'],
+            }})
+            await asyncio.sleep(0.06)
+
+            speaches.auto_done = True
+            await speaches.send({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item_1", "transcript": "Check status",
+            })
+            frames = await collect_until_any(chat, TURN_DONE)
+            audio_frames = await fakes.drain_for(audio, 0.4)
+            await audio.close()
+            await chat.close()
+
+        self.assertEqual(says(frames), ["Recovered A."])
+        self.assertEqual([f['text'] for f in audio_frames if f.get('t') == 'speaking'], ["Recovered A."])
+        self.assertEqual(audio_frames[-1], {"t": "speak_idle"})
+        self.assertIn("Recovered A.", spoken_texts(speaches.events))
+
+    async def test_f03_path_b_commit_error_before_audio_recovers_live(self):
+        self.fake.push_sse(tool_stream([("c1", "end_turn", {"text": "Recovered B."})]))
+        async with fakes.voice(auto_done=False) as (speaches, portal):
+            chat = await open_chat(portal, 'py-f03b')
+            audio = await self.open_audio(portal, speaches, 'py-f03b')
+
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_1", "transcript": "Say hello",
+                "eou_prob": 0.9, "audio_end_ms": 900,
+            })
+            await speaches.take_type('response.create')
+            await speaches.take_type('response.text.done')
+
+            await speaches.send({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item_1", "transcript": "Say hello",
+            })
+            cmt = await speaches.take_type('response.commit')
+            speaches.auto_done = True
+            await speaches.send({"type": "error", "error": {
+                "code": "response_commit_not_found",
+                "message": "dropped on SpeechStarted", "event_id": cmt['event_id'],
+            }})
+            frames = await collect_until_any(chat, TURN_DONE)
+            audio_frames = await fakes.drain_for(audio, 0.4)
+            await audio.close()
+            await chat.close()
+
+        self.assertEqual(says(frames), ["Recovered B."])
+        self.assertIn("Recovered B.", [f['text'] for f in audio_frames if f.get('t') == 'speaking'])
+        self.assertEqual(audio_frames[-1], {"t": "speak_idle"})
+        items = [e['item']['content'][0]['text'] for e in speaches.events if e.get('type') == 'conversation.item.create']
+        self.assertEqual(items, ["Recovered B."])
+
+    async def test_f04_aborted_speculative_does_not_leak_prepaid_lines(self):
+        calls = [0]
+
+        def fake_call(self_, system, history, tools, key, host, model, on_delta=None,
+                      force_tool=False, on_tool=None, on_think=None, think=False,
+                      traj_tag=None, abort=None):
+            calls[0] += 1
+            if calls[0] == 1:
+                if on_tool is not None:
+                    on_tool("s1", "say", '{"text":"Same line."}', True)
+                if abort is not None:
+                    abort.wait(5.0)
+                raise server.Aborted()
+            if on_tool is not None:
+                on_tool("r1", "end_turn", '{"text":"Same line."}', True)
+            return {
+                "stop": "tool_use", "text": "",
+                "tool_uses": [{"id": "r1", "name": "end_turn", "input": {"text": "Same line."}}],
+                "thinking": "", "usage": None,
+                "assistant": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "r1", "type": "function",
+                    "function": {"name": "end_turn", "arguments": '{"text":"Same line."}'},
+                }]},
+            }
+
+        with mock.patch.object(server.OpenAIBackend, 'call', fake_call):
+            async with fakes.voice() as (speaches, portal):
+                chat = await open_chat(portal, 'py-f04')
+                audio = await self.open_audio(portal, speaches, 'py-f04')
+
+                await speaches.send({
+                    "type": "input_audio_buffer.speculative_transcription",
+                    "item_id": "item_1", "transcript": "Repeat after me",
+                    "eou_prob": 0.9, "audio_end_ms": 900,
+                })
+                await speaches.take_type('response.create')
+                await speaches.take_type('response.text.done')
+                await asyncio.sleep(0.05)
+                self.assertEqual(server.ROOMS['py-f04'].prepaid_lines, [])
+
+                await speaches.send({"type": "input_audio_buffer.speech_started"})
+                await asyncio.sleep(0.06)
+                self.assertEqual(server.ROOMS['py-f04'].prepaid_lines, [])
+
+                await speaches.send({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "item_2", "transcript": "Repeat after me again",
+                })
+                frames = await collect_until_any(chat, TURN_DONE)
+                audio_frames = await fakes.drain_for(audio, 0.4)
+                await audio.close()
+                await chat.close()
+
+        self.assertEqual(says(frames), ["Same line."])
+        self.assertEqual([f['text'] for f in audio_frames if f.get('t') == 'speaking'], ["Same line."])
+        self.assertEqual(spoken_texts(speaches.events), ["Same line."])
+
+    async def test_f05_speculative_never_falls_back_to_live_speech_when_stream_text_off(self):
+        self.fake.push_sse(tool_stream([("s1", "end_turn", {"text": "Should stay silent."})]))
+        self.fake.push_sse(tool_stream([("r1", "end_turn", {"text": "Spoken after promote."})]))
+        async with fakes.voice() as (speaches, portal):
+            chat = await open_chat(portal, 'py-f05')
+            audio = await self.open_audio(portal, speaches, 'py-f05')
+            server.ROOMS['py-f05'].stream_text_ok = False
+
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_1", "transcript": "Draft question",
+                "eou_prob": 0.9, "audio_end_ms": 800,
+            })
+            await asyncio.sleep(0.12)
+            self.assertEqual(await fakes.drain_for(audio, 0.05), [])
+            self.assertEqual(spoken_texts(speaches.events), [])
+
+            await speaches.send({"type": "input_audio_buffer.speech_started"})
+            await asyncio.sleep(0.05)
+            await speaches.send({
+                "type": "input_audio_buffer.speculative_transcription",
+                "item_id": "item_2", "transcript": "Final question",
+                "eou_prob": 0.9, "audio_end_ms": 900,
+            })
+            await asyncio.sleep(0.12)
+            self.assertEqual(spoken_texts(speaches.events), [])
+
+            await speaches.send({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item_2", "transcript": "Final question",
+            })
+            frames = await collect_until_any(chat, TURN_DONE)
+            audio_frames = await fakes.drain_for(audio, 0.4)
+            await audio.close()
+            await chat.close()
+
+        self.assertEqual(says(frames), ["Spoken after promote."])
+        self.assertEqual([f['text'] for f in audio_frames if f.get('t') == 'speaking'], ["Spoken after promote."])
+        self.assertEqual(audio_frames[-1], {"t": "speak_idle"})
+        self.assertEqual(spoken_texts(speaches.events), ["Spoken after promote."])
+
+    async def test_f03_path_b_arm_recover_on_end_cancelled_by_drop_and_mute(self):
+        async with fakes.voice(auto_done=False) as (speaches, portal):
+            audio = await self.open_audio(portal, speaches, 'py-f03-drop')
+            room = server.ROOMS['py-f03-drop']
+
+            st = server.open_speech_stream(room, speculative=True)
+            st.push("Partial speculative text.")
+            await speaches.take_type('response.create')
+            st.commit()
+            cmt = await speaches.take_type('response.commit')
+
+            await speaches.send({
+                "type": "error",
+                "error": {
+                    "code": "response_commit_not_found",
+                    "message": "dropped on SpeechStarted",
+                    "event_id": cmt['event_id'],
+                },
+            })
+            for _ in range(50):
+                if room.active_stream is None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNone(room.active_stream)
+
+            creates_before = len([e for e in speaches.events if e.get('type') == 'response.create'])
+            await audio.send(json.dumps({"t": "speak_stop"}))
+            await asyncio.sleep(0.05)
+
+            st.push(" Tail after stop.")
+            st.end()
+            await asyncio.sleep(0.08)
+
+            self.assertTrue(room.speak_q.empty())
+            self.assertEqual(len([e for e in speaches.events if e.get('type') == 'response.create']), creates_before)
+
+            room.turn_gen += 1
+            room.speech_muted_gen = None
+            st2 = server.open_speech_stream(room, speculative=True)
+            st2.push("Second speculative text.")
+            await speaches.take_type('response.create')
+            st2.commit()
+            cmt2 = await speaches.take_type('response.commit')
+            await speaches.send({
+                "type": "error",
+                "error": {
+                    "code": "response_commit_not_found",
+                    "message": "dropped",
+                    "event_id": cmt2['event_id'],
+                },
+            })
+            for _ in range(50):
+                if room.active_stream is None:
+                    break
+                await asyncio.sleep(0.01)
+            creates_before2 = len([e for e in speaches.events if e.get('type') == 'response.create'])
+            await audio.send(json.dumps({"t": "speak", "on": False}))
+            for _ in range(50):
+                if not room.speak_on:
+                    break
+                await asyncio.sleep(0.01)
+            st2.end()
+            await asyncio.sleep(0.08)
+            self.assertTrue(room.speak_q.empty())
+            self.assertEqual(len([e for e in speaches.events if e.get('type') == 'response.create']), creates_before2)
+            await audio.close()

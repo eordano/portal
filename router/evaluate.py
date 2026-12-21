@@ -14,7 +14,6 @@ from collections import defaultdict
 
 NO_CALL = {"none", "no_tool"}
 
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True)
@@ -62,7 +61,6 @@ def main():
            "errors": sum("error" in x for x in picks), "metrics": {k: metrics(v) for k, v in sorted(by.items())}}
     json.dump({**out, "picks": picks}, open(a.out + ".json", "w"))
     print(json.dumps(out))
-
 
 if __name__ == "__main__":
     main()

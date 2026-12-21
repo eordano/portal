@@ -31,14 +31,11 @@ NOTES_LIMIT = 50
 SNIPPET_CHARS = 200
 RECALL_LIMIT = 8
 
-
 def room_hash(name):
     return hashlib.sha256(name.encode('utf-8')).hexdigest()
 
-
 def stamp(ts):
     return time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))
-
 
 class Store:
     def __init__(self, data_dir):
@@ -48,16 +45,12 @@ class Store:
         self._conn = None
 
     def _connect(self):
-        # Lazy: the db file appears on first use, never at import, so a
-        # server that records nothing writes nothing.
         if self._conn is None:
             os.makedirs(self.dir, exist_ok=True)
             conn = sqlite3.connect(self.path, check_same_thread=False)
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
             conn.executescript(SCHEMA)
-            # A db created before the tag column existed: CREATE TABLE IF
-            # NOT EXISTS leaves it alone, so the column is added here.
             if not any(row[1] == 'tag' for row in
                        conn.execute('PRAGMA table_info(events)')):
                 conn.execute('ALTER TABLE events ADD COLUMN tag TEXT')
@@ -65,10 +58,6 @@ class Store:
         return self._conn
 
     def _executor(self):
-        # One thread of its own, lazy like the connection: submission order
-        # from the event loop is execution order, so writes serialize with
-        # no asyncio.Lock held across the pool wait -- and store traffic
-        # never queues behind the shared default executor.
         if self._pool is None:
             self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         return self._pool

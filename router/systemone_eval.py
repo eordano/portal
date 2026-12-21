@@ -9,7 +9,6 @@ from urllib.request import Request, urlopen
 from clm_data import clm_question
 from mix import canonicalize
 
-
 def score_row(row, response):
     (qid, q), = row["questions"].items()
     keys = list(q["criteria"])
@@ -26,7 +25,6 @@ def score_row(row, response):
             "p": [float(probs[k]) for k in keys], "confidence": confidence,
             "source": (row.get("_meta") or {}).get("source", "?")}
 
-
 def summarize(rows):
     n = len(rows)
     if not n:
@@ -40,7 +38,6 @@ def summarize(rows):
             "whether": sum((r["pick"] in no_call) == (r["label"] in no_call) for r in rows) / n,
             "which_tool": sum(r["pick"] == r["label"] for r in tools) / len(tools) if tools else None,
             "tool_n": len(tools)}
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -74,7 +71,6 @@ def main():
               "metrics": summarize(scored), "rows": scored}
     Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result["metrics"]))
-
 
 if __name__ == "__main__":
     main()

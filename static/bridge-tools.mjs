@@ -7,11 +7,6 @@ export const LIMITS = {
   MAX_GREP_BYTES: 32 * 1024 * 1024,
   MAX_LIST: 500,
   MAX_DEPTH: 12,
-  // A regex arrives from the model, and the bridge is single-threaded: a
-  // catastrophically-backtracking pattern against a long line pins the event
-  // loop with nothing to interrupt it. Node has no regex timeout, so the two
-  // inputs that make backtracking explode are what get bounded -- the length
-  // of any one line fed to the pattern, and the total time the walk may take.
   MAX_GREP_LINE: 4096,
   MAX_GREP_MS: 10000,
   MAX_CMD_OUT: 100 * 1024,
@@ -139,6 +134,22 @@ export const DESCRIPTORS = {
       required: ['pane', 'keys'],
     },
   },
+  agy_list: {
+    description: 'List the panes on the bridge host that are running Antigravity (agy), one per line: pane id, state (idle, busy, or prompt -- blocked on its own permission dialog), working directory and the pane process. Panes are classified by what is on their screen, so a session reached over ssh or running in a sandbox is found too. Use the id with agy_ask.',
+    input_schema: { type: 'object', properties: {}, required: [] },
+  },
+  agy_ask: {
+    description: 'Send a prompt to another Antigravity (agy) session running in a tmux pane and wait for its answer. The pane must be idle; a busy or dialog-blocked one is refused rather than typed into. The reply is what appeared on the pane screen after the prompt.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        pane: { type: 'string', description: 'Pane id from agy_list.' },
+        prompt: { type: 'string', description: 'The prompt to send; may span several lines.' },
+        timeout_s: { type: 'number', description: 'Seconds to wait for the answer; default 300, max 600.' },
+      },
+      required: ['pane', 'prompt'],
+    },
+  },
   claude_list: {
     description: 'List the panes on the bridge host that are running Claude Code, one per line: pane id, state (idle, busy, or prompt -- blocked on its own permission dialog), working directory and the pane process. Panes are classified by what is on their screen, so a session reached over ssh or running in a sandbox is found too. Use the id with claude_ask.',
     input_schema: { type: 'object', properties: {}, required: [] },
@@ -186,7 +197,6 @@ export const DESCRIPTORS = {
 };
 
 export function hello(root, runners) {
-  // A runner outside DESCRIPTORS (a forwarded MCP tool) carries its own.
   const own = Object.entries(runners)
     .filter(([name, r]) => !DESCRIPTORS[name] && r && r.descriptor)
     .map(([, r]) => r.descriptor);

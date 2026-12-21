@@ -20,10 +20,8 @@ PNG = base64.b64decode(
     b'IQAAAABJRU5ErkJggg==')
 PNG_URL = 'data:image/png;base64,' + base64.b64encode(PNG).decode()
 
-
 def user_message(payload):
     return [m for m in payload['messages'] if m['role'] == 'user'][-1]
-
 
 class ParseDataUrlTest(unittest.TestCase):
     def test_a_base64_png_data_url_round_trips_to_its_bytes(self):
@@ -52,7 +50,6 @@ class ParseDataUrlTest(unittest.TestCase):
         with mock.patch.object(server, 'MAX_IMAGE_BYTES', 1024):
             self.assertIsNone(server.parse_data_url(big))
 
-
 class CollectImagesTest(unittest.TestCase):
     def test_unusable_captures_are_dropped_and_the_rest_survive(self):
         got = server.collect_images([PNG_URL, 'https://example.com/x.png', PNG_URL])
@@ -65,7 +62,6 @@ class CollectImagesTest(unittest.TestCase):
     def test_a_non_list_is_no_captures_rather_than_an_error(self):
         self.assertEqual(server.collect_images('nope'), [])
         self.assertEqual(server.collect_images(None), [])
-
 
 class UserContentTest(unittest.TestCase):
     def test_openai_without_images_stays_a_plain_string(self):
@@ -93,7 +89,6 @@ class UserContentTest(unittest.TestCase):
             parts = backend.user_content('', [('image/png', PNG)])
             self.assertTrue(parts)
             self.assertNotIn('text', [p.get('type') for p in parts])
-
 
 class CaptureTurnTest(ChatCase):
     async def chat(self, portal, room, body):
@@ -178,7 +173,6 @@ class CaptureTurnTest(ChatCase):
             await self.chat(portal, 'i7', {"text": "hi"})
         chat = [r for r in self.fake.requests if r['path'].endswith('/chat/completions')]
         self.assertEqual(user_message(chat[-1]['payload'])['content'], 'hi')
-
 
 class OcrToolTest(MetaCase):
     """The ocr meta tool re-reads natively-sent captures retained on the room."""
@@ -281,7 +275,6 @@ class OcrToolTest(MetaCase):
         self.assertIn(b'older-bytes', ocr[0]['body'])
         self.assertNotIn(b'newest-bytes', ocr[0]['body'])
 
-
 class FailedImageTurnTest(ChatCase):
     async def test_a_failed_image_turn_leaves_no_images_in_history(self):
         self.fake.push_raw(json.dumps(
@@ -306,10 +299,8 @@ class FailedImageTurnTest(ChatCase):
             self.assertEqual(frames[-1]['text'], 'Recovered.')
             await ws.close()
 
-
 if __name__ == '__main__':
     unittest.main()
-
 
 class ParkedCaptureTest(ChatCase):
     """The voice lane starts its turns on the server, where the browser's
@@ -353,12 +344,10 @@ class ParkedCaptureTest(ChatCase):
         self.assertEqual(user_message(chat[-1]['payload'])['content'],
                          "[file a.txt]\nhello\n\nsummarize it")
 
-
 def pictured(text):
     return {"role": "user", "content": [
         {"type": "text", "text": text},
         {"type": "image_url", "image_url": {"url": PNG_URL}}]}
-
 
 class StaleCaptureTest(unittest.TestCase):
     """A screen shared frame by frame would otherwise fill the context with

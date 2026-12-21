@@ -14,7 +14,6 @@ from fakes import (PortalServer, attach_bridge, recv_json, serve_tool_calls)
 
 import portal_mcp
 
-
 CLAUDE_TOOLS = fakes.BRIDGE_TOOLS + [
     {"name": "claude_list", "description": "list Claude Code panes",
      "input_schema": {"type": "object", "properties": {}}},
@@ -28,14 +27,12 @@ READ_BYTES_TOOLS = fakes.BRIDGE_TOOLS + [
          "path": {"type": "string"}}}},
 ]
 
-
 async def open_tools(portal, room, **kw):
     """Tools socket past its greeting snapshot."""
     ws = await portal.connect('tools', room, **kw)
     first = await recv_json(ws)
     assert first.get('t') == 'tools', first
     return ws, first
-
 
 async def lane_frame(ws, kind, timeout=5.0):
     """The next frame of one kind; broadcast noise (bridge status, chat
@@ -44,7 +41,6 @@ async def lane_frame(ws, kind, timeout=5.0):
         msg = await recv_json(ws, timeout)
         if msg.get('t') == kind:
             return msg
-
 
 class ToolsLane(unittest.IsolatedAsyncioTestCase):
 
@@ -70,8 +66,6 @@ class ToolsLane(unittest.IsolatedAsyncioTestCase):
             calls = await serve_tool_calls(bridge, 1, reply='hello world')
             self.assertEqual(calls[0]['name'], 'read_file')
             self.assertEqual(calls[0]['input'], {"path": "a.txt"})
-            # Lane-owned ids keep room.pending safe from collision with
-            # model-issued tool_use ids on the agent path.
             self.assertTrue(calls[0]['id'].startswith('lane-'))
             res = await lane_frame(ws, 'result')
             self.assertEqual(res['id'], 'c1')
@@ -205,7 +199,6 @@ class ToolsLane(unittest.IsolatedAsyncioTestCase):
             for sock in (ws, bridge):
                 await sock.close()
 
-
 class McpShim(unittest.IsolatedAsyncioTestCase):
     """portal_mcp's Lane and Mcp against the real lane on loopback: the
     stdio framing is trivial, so what earns a socket test is the proxy --
@@ -282,7 +275,6 @@ class McpShim(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plain[0]['type'], 'text')
         listing = portal_mcp.tool_content('list_dir', {"content": "a\nb"})
         self.assertEqual(listing, [{"type": "text", "text": "a\nb"}])
-
 
 if __name__ == '__main__':
     unittest.main()

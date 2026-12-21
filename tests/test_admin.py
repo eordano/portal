@@ -18,15 +18,12 @@ from fakes import (TURN_DONE, PortalServer, attach_bridge, collect_until_any,
 import server
 import tui
 
-
-
 async def open_admin(portal):
     """Admin socket past its greeting snapshot."""
     ws = await portal.connect('admin', 'ignored')
     first = await recv_json(ws)
     assert first.get('t') == 'rooms', first
     return ws, first
-
 
 async def activity_until(ws, kind, timeout=5.0):
     """Every activity mirror up to and including the first whose inner
@@ -40,14 +37,12 @@ async def activity_until(ws, kind, timeout=5.0):
         if (msg.get('frame') or {}).get('t') == kind:
             return out
 
-
 class AdminCase(fakes.AgentCase):
     ENV = dict(SPEACHES_WS='', ADMIN_SNAPSHOT_EVERY=0.2)
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
         server.ADMIN_OBSERVERS.clear()
-
 
 class LoopbackOnlyTest(AdminCase):
     async def test_non_loopback_peer_is_closed(self):
@@ -69,7 +64,6 @@ class LoopbackOnlyTest(AdminCase):
         self.assertFalse(server.admin_peer_ok(peer(('192.168.1.9', 55555))))
         self.assertFalse(server.admin_peer_ok(peer(('100.100.100.100', 55555))))
         self.assertFalse(server.admin_peer_ok(peer(None)))
-
 
 class SnapshotTest(AdminCase):
     async def test_snapshot_shape_with_bridge_and_running_turn(self):
@@ -103,7 +97,6 @@ class SnapshotTest(AdminCase):
             self.assertEqual(row['turn'], 'idle')
             await admin.close()
             await chat.close()
-
 
 class MirrorTest(AdminCase):
     async def test_a_chat_turn_reaches_the_observer(self):
@@ -139,7 +132,6 @@ class MirrorTest(AdminCase):
             self.assertTrue(gone, 'the failed observer must be dropped')
             await chat.close()
 
-
 class ReadOnlyTest(AdminCase):
     async def test_admin_lane_cannot_inject(self):
         async with PortalServer() as portal:
@@ -154,12 +146,10 @@ class ReadOnlyTest(AdminCase):
                               ('chat_start', 'chat_user', 'chat_final')], [])
             self.assertEqual(server.ROOMS['inj'].history, [])
             self.assertEqual(self.fake.requests, [])
-            # The lane survives being talked at: snapshots keep landing.
             nxt = await recv_json(admin)
             self.assertEqual(nxt['t'], 'rooms')
             await admin.close()
             await chat.close()
-
 
 class RenderLineTest(unittest.TestCase):
     def test_tool_line_leads_with_pane_and_cmd(self):
@@ -189,7 +179,6 @@ class RenderLineTest(unittest.TestCase):
         self.assertIsNone(tui.render_event({"t": "chat_delta", "text": "x"}))
         self.assertIsNone(tui.render_event({"t": "tool_delta", "id": "1",
                                             "name": "grep", "args": "{"}))
-
 
 if __name__ == '__main__':
     unittest.main()

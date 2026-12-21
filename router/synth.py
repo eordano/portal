@@ -39,7 +39,6 @@ STYLE = (
     "in \"earlier\" (\"User: ...\" / \"Assistant: ...\" / \"Assistant used: <tool>\"), "
     "and write the message so it only makes sense with that context.")
 
-
 def chat(host, model, prompt, max_tokens=8000, temperature=0.9, attempts=8):
     body = json.dumps({"model": model, "temperature": temperature, "max_tokens": max_tokens,
                        "messages": [{"role": "user", "content": prompt}]}).encode()
@@ -53,15 +52,12 @@ def chat(host, model, prompt, max_tokens=8000, temperature=0.9, attempts=8):
                 raise
             time.sleep(min(120, 5 * 2 ** n))
 
-
 def json_block(text):
     m = re.search(r"\[.*\]", text, re.S)
     return json.loads(m.group(0)) if m else []
 
-
 def tool_list(catalog):
     return "\n".join(f"- {k}: {v or ''}" for k, v in catalog.items())
-
 
 def write_prompt(catalog, tool, n):
     if tool == NONE:
@@ -79,7 +75,6 @@ def write_prompt(catalog, tool, n):
             "[{\"earlier\": [\"User: ...\", \"Assistant: ...\"], \"message\": \"...\"}]; "
             "\"earlier\" is [] for standalone messages.")
 
-
 def judge_prompt(catalog, items):
     lines = []
     for n, (earlier, message) in enumerate(items, 1):
@@ -90,16 +85,13 @@ def judge_prompt(catalog, items):
             "decide which ONE tool the assistant should call first, or none.\n\n"
             + "\n".join(lines) + "\n\nAnswer with only a JSON array of tool names, one per message, in order.")
 
-
 def state_of(earlier, message):
     return (("Earlier:\n" + "\n".join(earlier) + "\n\n") if earlier else "") + "Latest user message: " + message
-
 
 def offered(catalog, label, rng):
     group = next((g for g, ts in GROUPS.items() if label in ts), None)
     keep = [g for g in GROUPS if g in ALWAYS or g == group or rng.random() < 0.6]
     return {k: catalog[k] for g in keep for k in GROUPS[g] if k in catalog}
-
 
 def cached(path, key, fn):
     try:
@@ -114,7 +106,6 @@ def cached(path, key, fn):
     with open(path, "a") as f:
         f.write(json.dumps({"key": key, "value": value}, ensure_ascii=False) + "\n")
     return value
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -197,7 +188,6 @@ def main():
     from collections import Counter
     print(len(kept), "kept", dict(Counter(r["questions"]["tool"]["label"] for r in kept)))
     print("dropped by judge", dropped)
-
 
 if __name__ == "__main__":
     main()

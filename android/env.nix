@@ -1,8 +1,3 @@
-# The Android build environment behind Rock, shared by every Android app in
-# the tree (locationtracker, new-garden): one android-nixpkgs instance, one
-# SDK recipe, one JDK/gradle pair, and gradle's offline dependency fetcher
-# pinned to IPv4 because dl.google.com answers 404 over IPv6 from some
-# networks while gradle, which picks IPv4 itself, never notices.
 {
   pkgs,
   nixpkgs,

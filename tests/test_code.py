@@ -25,11 +25,9 @@ from test_meta import MetaCase
 
 import server
 
-
 def source_rows(result):
     return [(int(m[1]), m[2]) for line in result.splitlines()
             if (m := re.match(r'^([0-9]+):[0-9a-f]{3}\|(.*)$', line))]
-
 
 async def http_get(port, path, headers=None):
     def go():
@@ -40,7 +38,6 @@ async def http_get(port, path, headers=None):
     status, body, hdrs = await asyncio.to_thread(go)
     http_get.headers = hdrs
     return status, body
-
 
 class CodeCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -79,7 +76,6 @@ class CodeCase(unittest.IsolatedAsyncioTestCase):
     def put(self, **msg):
         return server.patch_put(msg, 'user')
 
-
 class LaneGateTest(CodeCase):
     async def test_the_lane_is_off_without_a_token(self):
         with mock.patch.object(server, 'CODE_TOKEN', ''):
@@ -111,7 +107,6 @@ class LaneGateTest(CodeCase):
                          ['code_search', 'code_read', 'patch_propose', 'patch_list'])
         self.assertEqual(server.code_tools(types.SimpleNamespace(code=False)), [])
         self.assertEqual(server.code_tools(types.SimpleNamespace()), [])
-
 
 class TreeAndReadTest(CodeCase):
     async def test_the_tree_lists_modules_then_static_text_files(self):
@@ -157,7 +152,6 @@ class TreeAndReadTest(CodeCase):
         for args in ({'start': 10, 'end': 9}, {'start': 10, 'lines': 3, 'end': 12}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 server.code_read('server.py', **args)
-
 
 class CodeSearchTest(CodeCase):
     def test_multiple_queries_locate_the_end_of_a_large_file(self):
@@ -272,7 +266,6 @@ class CodeSearchTest(CodeCase):
         for args in ({'start': 0}, {'start': -1}, {'lines': -1}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 server.code_read('server.py', **args)
-
 
 class CodeToolsTest(CodeCase, MetaCase):
     CODE = True
@@ -523,8 +516,6 @@ class CodeToolsTest(CodeCase, MetaCase):
                 self.assertFalse(patch['enabled'])
                 self.assertEqual(patch['files']['static/app.js']['text'], 'console.log(3);\n')
 
-
-
 class CodeSnapshotTest(CodeCase):
     def test_snapshot_converts_only_read_addresses_and_rejects_concurrent_changes(self):
         text = 'one\ntwo\nthree\n'
@@ -584,7 +575,6 @@ class CodeSnapshotTest(CodeCase):
                 'text': 'if broken('}, 'agent')
         self.assertEqual(server.all_patches(), [])
 
-
 class DefinitionSearchTest(CodeCase):
     def test_python_names_exclude_mentions_and_report_exact_multiline_ranges(self):
         (self.pristine / 'server.py').write_text(
@@ -613,7 +603,6 @@ class DefinitionSearchTest(CodeCase):
                                  definitions=True, snapshots=snapshots)
         self.assertIn('Search truncated', out)
         self.assertEqual(set(snapshots['static/app.js']['anchors']), {1})
-
 
 class CodeProtocolTest(unittest.TestCase):
     def setUp(self):
@@ -705,7 +694,6 @@ class CodeProtocolTest(unittest.TestCase):
         self.assertIsNone(server.recover_code_call({'content': raw}, []))
         self.assertIsNone(server.recover_code_call({'content': raw, 'tool_calls': [1]}, self.tools))
 
-
 class FlatPatchTest(CodeCase):
     def proposal(self):
         return {'name': 'flat', 'title': 'Flat edit', 'path': 'static/app.js',
@@ -743,7 +731,6 @@ class FlatPatchTest(CodeCase):
         p = server.patch_put(msg | {'op': 'insert_after'}, 'agent')
         self.assertEqual(p['files']['static/app.js']['text'], 'one\ntwo\nreplacement\nthree\n')
 
-
 class HashlineTest(CodeCase):
     def snapshot(self, rel='static/app.js'):
         out = server.code_read(rel)
@@ -773,7 +760,6 @@ class HashlineTest(CodeCase):
         self.assertEqual(read.splitlines()[1], search.splitlines()[1])
         self.assertEqual(re.search('revision=([0-9a-f]+)', read).group(1),
                          re.search('revision=([0-9a-f]+)', search).group(1))
-        # Content hashes ignore newline spelling but include indentation.
         self.assertEqual(server.line_anchor(2, '  return "world";\n'),
                          server.line_anchor(2, '  return "world";\r\n'))
         self.assertNotEqual(server.line_anchor(2, '  return "world";'),
@@ -892,7 +878,6 @@ class HashlineTest(CodeCase):
             self.put(name='outside', line_edits=[{'path': '/etc/passwd', 'revision': 'x',
                                                 'edits': []}])
 
-
 class OverlayTest(CodeCase):
     async def test_an_enabled_static_patch_is_served_and_a_disabled_one_is_not(self):
         async with PortalServer() as portal:
@@ -929,12 +914,6 @@ class OverlayTest(CodeCase):
             self.put(name='bad', edits=[{'path': 'server.py', 'old': '\n', 'new': 'x'}])
 
     def test_reproposing_edits_starts_from_the_served_text_not_the_earlier_copy(self):
-        # A model rebasing a patch files partial attempts under one name:
-        # attempt one edits a region, attempt two's old strings still name
-        # the file as code_read shows it. Seeding attempt two from attempt
-        # one's copy makes those strings unfindable -- "found 0 times" on a
-        # string sitting in plain sight -- so each proposal starts from the
-        # served text and re-proposing replaces rather than compounds.
         self.put(name='rebase', edits=[
             {'path': 'server.py', 'old': 'VALUE = 1', 'new': 'VALUE = 2'}])
         p = self.put(name='rebase', edits=[
@@ -962,7 +941,6 @@ class OverlayTest(CodeCase):
         self.assertFalse(p['enabled'])
         self.assertEqual(p['by'], 'agent')
 
-
 class ClientPatchTest(CodeCase):
     async def test_enabled_client_code_ships_with_the_page_and_moves_live(self):
         async with PortalServer() as portal:
@@ -984,7 +962,6 @@ class ClientPatchTest(CodeCase):
             self.assertIn(b'= [];', (await http_get(portal.port, '/patches.js'))[1])
             await ws.close()
             await chat.close()
-
 
 class SafeModeTest(CodeCase):
     """/safe-mode is the way back into a page a patch broke: a cookie under
@@ -1016,7 +993,6 @@ class SafeModeTest(CodeCase):
             self.assertIn(b'__PORTAL_SAFE = true', body)
             self.assertIn(b'"name": "page"', (await http_get(portal.port, '/patches.js'))[1])
         self.assertTrue(server.load_patch('page')['enabled'])
-
 
 class RelaunchTest(CodeCase):
     def test_a_module_patch_relaunches_from_the_live_dir_under_a_boot_mark(self):
@@ -1079,7 +1055,6 @@ class RelaunchTest(CodeCase):
         self.assertEqual(argv[1], str(self.pristine / 'server.py'))
         self.assertNotIn('PORTAL_PATCHED', env)
         self.assertEqual(env['PORTAL_PRISTINE_DIR'], str(self.pristine))
-
 
 if __name__ == '__main__':
     unittest.main()

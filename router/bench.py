@@ -16,7 +16,6 @@ from kev.checkpoint import Checkpoint, LoadOptions  # noqa: E402
 from kev.api import SystemOneRequest, to_record  # noqa: E402
 from kev.serve import Server  # noqa: E402
 
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True)
@@ -62,7 +61,6 @@ def main():
         out["gpu_resident_gb"] = round(resident / 2**30, 2)
         out["gpu_infer_peak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
     print(json.dumps(out))
-
 
 if __name__ == "__main__":
     main()

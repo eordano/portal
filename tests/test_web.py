@@ -20,11 +20,11 @@ from urllib.parse import quote
 
 from fakes import kinds, tool_stream
 from fakes import tool_results
+from fakes import PortalServer, chat_turn, final, open_chat, recv_json, text_stream
 
 import server
 
 from test_meta import MetaCase
-
 
 class FakeProxy:
     """urllib sends a plain-http request to a forward proxy as an
@@ -80,7 +80,6 @@ class FakeProxy:
         self.httpd.shutdown()
         self.httpd.server_close()
 
-
 def tool_content(room, cid):
     """The full result the model saw, straight from the room history: the
     tool_result frame only carries a 160-char preview."""
@@ -88,7 +87,6 @@ def tool_content(room, cid):
         if m.get('role') == 'tool' and m.get('tool_call_id') == cid:
             return m['content']
     raise AssertionError('no tool result for %s' % cid)
-
 
 class GatingTest(unittest.TestCase):
     """No proxy, no tool -- and no key, no web_search."""
@@ -143,6 +141,28 @@ class GatingTest(unittest.TestCase):
         self.assertIn('fetch_url', keyed)
         self.assertIn('web_search', keyed)
 
+    def test_a_typed_room_gets_the_tools_without_the_voice_words(self):
+        typed = types.SimpleNamespace(bridge=None, tools=[], audio=None,
+                                      web=True, code=True)
+        voiced = types.SimpleNamespace(bridge=None, tools=[], audio=object(),
+                                       web=True, code=True)
+        with mock.patch.multiple(server, META_ON=True, KAGI_KEY='',
+                                 FETCH_PROXY='http://p:1'):
+            t, v = server.system_for(typed), server.system_for(voiced)
+            offered = {x['name'] for x in server.offered_tools(typed)}
+        self.assertTrue({'fetch_url', 'code_search', 'spawn_agents'} <= offered)
+        self.assertFalse({x['name'] for x in server.META_TOOLS} & offered,
+                         'say, end_turn and the voice knobs need a voice lane')
+        self.assertNotIn(server.META_BRIEF, t)
+        self.assertIn(server.META_BRIEF, v)
+        for brief in (server.WEB_BRIEFS['fetch_url'], server.CODE_BRIEF):
+            self.assertIn(brief, t)
+            self.assertIn(brief, v)
+        self.assertIn(server.SPAWN_TYPED_BRIEF, t)
+        self.assertNotIn(server.SPAWN_BRIEF, t)
+        self.assertIn(server.SPAWN_BRIEF, v)
+        self.assertNotIn(server.CODE_META_TAIL, t)
+        self.assertIn(server.CODE_META_TAIL, v)
 
 class CheckUrlTest(unittest.TestCase):
     def test_public_hosts_and_addresses_pass(self):
@@ -158,7 +178,6 @@ class CheckUrlTest(unittest.TestCase):
                     'ftp://example.org/x', 'gopher://example.org/x',
                     'http:///nohost'):
             self.assertIsNotNone(server.check_url(url), url)
-
 
 class CheckUrlResolvedTest(unittest.TestCase):
     """The hostname half of the SSRF gate, resolver faked per test."""
@@ -201,7 +220,6 @@ class CheckUrlResolvedTest(unittest.TestCase):
             self.assertIn('not a public address',
                           server.check_url_resolved('http://127.0.0.1/x'))
 
-
 class WebCase(MetaCase):
     WEB = True
     """A full meta turn against the fake proxy: dispatch, executor,
@@ -209,11 +227,6 @@ class WebCase(MetaCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        # The fabricated target names must resolve for the SSRF gate yet
-        # never dial: unmapped names answer a public documentation address,
-        # self.resolves overrides per test, and literals fall through to
-        # the real resolver so the loopback proxy and portal sockets keep
-        # connecting.
         self.resolves = {}
         real_gai = socket.getaddrinfo
 
@@ -243,7 +256,6 @@ class WebCase(MetaCase):
                          'a web tool failure must never be turn-fatal')
         return frames
 
-
 class OfferTest(WebCase):
     async def test_configured_web_tools_ride_after_the_meta_tools(self):
         with FakeProxy() as proxy:
@@ -271,12 +283,44 @@ class OfferTest(WebCase):
         self.assertNotIn('web_search', system)
         self.assertNotIn('fetch_url', system)
 
+class TypedWebTest(WebCase):
+    """A typed room, no audio lane, runs the plain loop with the same web
+    tools: Explore the web works without voice."""
+
+    async def test_a_typed_room_fetches_without_a_voice_lane(self):
+        self.fake.push_sse(tool_stream(
+            [("t1", "fetch_url", {"url": "http://web.test/page"})]))
+        self.fake.push_sse(text_stream(["Hello world."]))
+        with FakeProxy() as proxy:
+            proxy.routes['http://web.test/page'] = (200, 'text/html', PAGE)
+            with mock.patch.multiple(server, FETCH_PROXY=proxy.url,
+                                     KAGI_KEY='k'):
+                async with PortalServer() as portal:
+                    chat = await open_chat(portal, 'tw1')
+                    await chat.send(json.dumps({"t": "prompt", "text": "",
+                                                "web": True}))
+                    ok = await recv_json(chat)
+                    while ok.get('t') != 'prompt_ok':
+                        ok = await recv_json(chat)
+                    self.assertTrue(ok.get('web'))
+                    frames = await chat_turn(self, chat, 'look it up')
+                    await chat.close()
+        offered = [t['function']['name']
+                   for t in self.fake.requests[0]['payload']['tools']]
+        self.assertEqual(offered, ['web_search', 'fetch_url', 'spawn_agents'],
+                         'the web tools without say or end_turn')
+        system = self.fake.requests[0]['payload']['messages'][0]['content']
+        self.assertIn('fetch_url', system)
+        self.assertNotIn(server.META_BRIEF, system)
+        self.assertTrue(tool_results(frames, 'fetch_url')[0]['ok'])
+        self.assertEqual(tool_content('tw1', 't1'),
+                         'The & Title\n\nHello world & more.')
+        self.assertEqual(final(frames), 'Hello world.')
 
 PAGE = (b'<html><head><title>The &amp; Title</title>'
         b'<script>var x = "<b>never this</b>";</script>'
         b'<style>body { color: red; }</style></head>'
         b'<body><p>Hello   <b>world</b> &amp; more.</p></body></html>')
-
 
 class FetchUrlTest(WebCase):
     async def test_fetch_goes_through_the_proxy_and_strips_the_page(self):
@@ -409,7 +453,6 @@ class FetchUrlTest(WebCase):
         self.assertFalse(tool_results(frames, 'fetch_url')[0]['ok'])
         self.assertEqual(tool_content('wf11', 'c1'), 'url is required')
 
-
 class ResolveGuardTest(WebCase):
     """The gate resolves hostnames too, end to end through a turn."""
 
@@ -448,14 +491,12 @@ class ResolveGuardTest(WebCase):
         self.assertFalse(tool_results(frames, 'fetch_url')[0]['ok'])
         self.assertIn('not a public address', tool_content('rg3', 'c1'))
 
-
 KAGI_DOC = {"data":
             [{"t": 0, "title": "Result %d" % i,
               "url": "http://r%d.test/" % i,
               "snippet": "About <b>thing</b> %d" % i}
              for i in range(8)]
             + [{"t": 1, "list": ["related", "searches"]}]}
-
 
 class WebSearchTest(WebCase):
     KAGI_TEST_URL = 'http://kagi.test/api/v0/search?q='
@@ -516,7 +557,6 @@ class WebSearchTest(WebCase):
         self.assertFalse(res['ok'])
         self.assertIn('web_search is not a tool offered', tool_content('ws4', 'c1'),
                       'an unoffered tool is refused before the bridge, with the reason')
-
 
 if __name__ == '__main__':
     unittest.main()

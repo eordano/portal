@@ -27,7 +27,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import server
 
-
 FRAMES = json.loads(
     (Path(__file__).resolve().parent.parent / 'wire' / 'frames.json')
     .read_text())
@@ -35,7 +34,6 @@ OUTBOUND_FRAMES = frozenset(FRAMES['outbound'])
 TURN_DONE = frozenset({'chat_final', 'chat_err', 'chat_cut'})
 assert TURN_DONE <= OUTBOUND_FRAMES, (
     'TURN_DONE names a frame wire/frames.json does not declare')
-
 
 class FakeResponse:
     def __init__(self, status, body):
@@ -49,11 +47,8 @@ class FakeResponse:
     def readline(self):
         return self._buf.readline()
 
-    # upstream() reads response headers; _post_json does not. Without this a
-    # scripted 200 surfaces as a 502 "conn:" error and gets retried.
     def getheaders(self):
         return []
-
 
 class FakeConnection:
     def __init__(self, fake, host):
@@ -63,9 +58,6 @@ class FakeConnection:
 
     def request(self, method, path, body=None, headers=None):
         raw = body.encode() if isinstance(body, str) else body
-        # Not every upstream call is JSON: /v1/ocr and /v1/audio/transcriptions
-        # post multipart, so the decoded form is recorded when there is one and
-        # the bytes are always kept.
         try:
             payload = json.loads(raw.decode()) if raw else None
         except (UnicodeDecodeError, ValueError):
@@ -86,7 +78,6 @@ class FakeConnection:
         self.closes += 1
         self.fake.closes += 1
 
-
 def sse_body(frames, done=True):
     """Frames are dicts (wrapped as `data: <json>`) or raw lines passed through."""
     out = []
@@ -101,11 +92,7 @@ def sse_body(frames, done=True):
         out.append('')
     return ('\n'.join(out) + '\n').encode()
 
-
 class FakeHTTPS:
-    # urllib's handlers (3.13+) read class attributes straight off the
-    # connection class -- debuglevel, _http_vsn and friends -- so unknown
-    # lookups fall through to the real class captured before the patch.
     _real = http.client.HTTPSConnection
 
     def __getattr__(self, name):
@@ -136,10 +123,8 @@ class FakeHTTPS:
     def patch(self):
         return mock.patch('http.client.HTTPSConnection', self)
 
-
 AGENT_ENV = dict(AGENT_API='openai', AGENT_HOST='llm.test', AGENT_MODEL='m',
                  AGENT_KEY='k', AGENT_STREAM=True)
-
 
 class HttpCase(unittest.TestCase):
     """A faked HTTPS upstream and, when BACKEND is set, one backend."""
@@ -152,7 +137,6 @@ class HttpCase(unittest.TestCase):
         self.addCleanup(self.patcher.stop)
         if self.BACKEND:
             self.backend = self.BACKEND()
-
 
 class AgentCase(unittest.IsolatedAsyncioTestCase):
     """Fresh rooms, a faked LLM and the standard agent config; ENV adds to
@@ -173,12 +157,10 @@ class AgentCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(p.stop)
         return p
 
-
 def reset_voices(case):
     server._VOICES_CACHE[:] = [0.0, []]
     case.addCleanup(lambda: server._VOICES_CACHE.__setitem__(
         slice(None), [0.0, []]))
-
 
 @contextlib.asynccontextmanager
 async def voice(**kw):
@@ -187,12 +169,10 @@ async def voice(**kw):
         with mock.patch.object(server, 'SPEACHES_WS', speaches.url):
             yield speaches, portal
 
-
 def text_stream(pieces, finish_reason='stop'):
     return ([openai_chunk({"role": "assistant", "content": ""})]
             + [openai_chunk({"content": p}) for p in pieces]
             + [openai_chunk({}, finish_reason=finish_reason)])
-
 
 def tool_stream(calls, pieces=()):
     """An OpenAI SSE body that thinks in `pieces` and then calls `calls`."""
@@ -205,10 +185,8 @@ def tool_stream(calls, pieces=()):
     chunks.append(openai_chunk({}, finish_reason="tool_calls"))
     return chunks
 
-
 def tool_call_stream(name, args):
     return tool_stream([("call_w", name, args)])
-
 
 def anthropic_stream(calls=(), text='', stop='tool_use'):
     """An Anthropic SSE body that says `text` and then calls `calls`."""
@@ -235,45 +213,68 @@ def anthropic_stream(calls=(), text='', stop='tool_use'):
     frames.append({"type": "message_delta", "delta": {"stop_reason": stop}})
     return frames
 
-
 def anthropic_text_stream(text):
     return anthropic_stream(text=text, stop='end_turn')
-
 
 def kinds(frames):
     return [f.get('t') for f in frames]
 
-
 def deltas(frames):
     return ''.join(f['text'] for f in frames if f.get('t') == 'chat_delta')
-
 
 def final(frames):
     finals = [f for f in frames if f.get('t') == 'chat_final']
     assert len(finals) == 1, 'expected exactly one chat_final, got %d' % len(finals)
     return finals[0]['text']
 
-
 def says(frames):
     return [f['text'] for f in frames if f.get('t') == 'say']
 
-
 def spoken_texts(events):
-    """What actually reached the synthesiser, in order."""
-    return [e['item']['content'][0]['text']
-            for e in events if e.get('type') == 'conversation.item.create']
-
+    """What actually reached the synthesiser, in order (items and live/committed text streams)."""
+    out = []
+    stream = None
+    def _matches(e):
+        if stream is None:
+            return False
+        rid = e.get('response_id') or None
+        return rid == stream['id'] if stream['id'] else rid is None
+    for e in events:
+        typ = e.get('type')
+        if typ == 'conversation.item.create':
+            out.append(e['item']['content'][0]['text'])
+        elif typ == 'response.create':
+            resp = e.get('response') or {}
+            if resp.get('stream_text') is True:
+                stream = {
+                    'id': resp.get('response_id') or None,
+                    'text': '',
+                    'committed': resp.get('speculative') is not True,
+                    'done': False,
+                }
+        elif typ == 'response.text.delta' and _matches(e):
+            stream['text'] += e.get('delta') or ''
+        elif typ == 'response.commit' and _matches(e):
+            stream['committed'] = True
+            if stream['done']:
+                out.append(stream['text'])
+                stream = None
+        elif typ == 'response.text.done' and _matches(e):
+            stream['done'] = True
+            if stream['committed']:
+                out.append(stream['text'])
+                stream = None
+        elif typ == 'response.cancel' and _matches(e):
+            stream = None
+    return out
 
 def sans_tag(frame):
     """chat_final carries a per-attempt trajectory tag (a fresh uuid), so
     equality asserts strip it and pin everything that is deterministic."""
     f = dict(frame)
     f.pop("tag", None)
-    # The closing frame also carries the room's context split, a count that
-    # moves with every prompt change; the ring's own tests pin it.
     f.pop("context", None)
     return f
-
 
 REPLY = ["The build finished ", "in forty seconds. ", "Nothing else to report."]
 WHOLE = ''.join(REPLY)
@@ -340,14 +341,12 @@ EXEC_BRIDGE_TOOLS = [
          "timeout_s": {"type": "number"}}}},
 ]
 
-
 def openai_chunk(delta=None, finish_reason=None, **extra):
     chunk = {'id': 'chatcmpl-fake', 'object': 'chat.completion.chunk',
              'choices': [{'index': 0, 'delta': delta or {},
                           'finish_reason': finish_reason}]}
     chunk.update(extra)
     return chunk
-
 
 class FakeSpeaches:
     """Records every inbound event; optionally answers response.create with the
@@ -366,6 +365,7 @@ class FakeSpeaches:
         self.audio = audio
         self.status = status
         self.seq = 0
+        self._active_stream = None
 
     async def __aenter__(self):
         self._ctx = serve(self._handler, '127.0.0.1', 0)
@@ -376,6 +376,14 @@ class FakeSpeaches:
 
     async def __aexit__(self, *exc):
         await self._ctx.__aexit__(*exc)
+
+    def _stream_matches(self, ev):
+        if self._active_stream is None:
+            return False
+        rid = ev.get('response_id') or None
+        if self._active_stream['has_client_id']:
+            return rid == self._active_stream['id']
+        return rid is None or rid == self._active_stream['id']
 
     async def _handler(self, ws):
         self.ws = ws
@@ -389,8 +397,43 @@ class FakeSpeaches:
                 ev = json.loads(message)
                 self.events.append(ev)
                 await self.inbox.put(ev)
-                if ev.get('type') == 'response.create' and self.auto_done:
-                    await self.bracket()
+                typ = ev.get('type')
+                if typ == 'response.create':
+                    resp = ev.get('response') or {}
+                    client_id = resp.get('response_id') or None
+                    if resp.get('stream_text') is True:
+                        self.seq += 1
+                        rid = client_id or ('resp_%d' % self.seq)
+                        self._active_stream = {
+                            'id': rid,
+                            'has_client_id': client_id is not None,
+                            'speculative': resp.get('speculative') is True,
+                            'text': '',
+                            'done': False,
+                            'committed': resp.get('speculative') is not True,
+                        }
+                    elif self.auto_done:
+                        await self.bracket(response_id=client_id)
+                elif typ == 'response.text.delta' and self._stream_matches(ev):
+                    self._active_stream['text'] += ev.get('delta') or ''
+                elif typ == 'response.text.done' and self._stream_matches(ev):
+                    self._active_stream['done'] = True
+                    if self._active_stream['committed']:
+                        rid = self._active_stream['id']
+                        text = self._active_stream['text']
+                        self._active_stream = None
+                        if self.auto_done:
+                            await self.bracket(transcript=text, response_id=rid)
+                elif typ == 'response.commit' and self._stream_matches(ev):
+                    self._active_stream['committed'] = True
+                    if self._active_stream['done']:
+                        rid = self._active_stream['id']
+                        text = self._active_stream['text']
+                        self._active_stream = None
+                        if self.auto_done:
+                            await self.bracket(transcript=text, response_id=rid)
+                elif typ == 'response.cancel' and self._stream_matches(ev):
+                    self._active_stream = None
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
@@ -398,9 +441,14 @@ class FakeSpeaches:
             self.disconnected.set()
 
     async def send(self, obj):
+        if (obj.get('type') == 'input_audio_buffer.speech_started'
+                and self._active_stream is not None
+                and self._active_stream['speculative']
+                and not self._active_stream['committed']):
+            self._active_stream = None
         await self.ws.send(json.dumps(obj))
 
-    async def bracket(self, status=None, audio=None, transcript='spoken'):
+    async def bracket(self, status=None, audio=None, transcript='spoken', response_id=None):
         """The full ten-event bracket speaches actually emits, in order.
 
         Portal reads four of these today. The other six are sent anyway so a
@@ -408,7 +456,7 @@ class FakeSpeaches:
         is tested against what the server sends, not against what portal
         happened to need when these fakes were written."""
         self.seq += 1
-        rid = 'resp_%d' % self.seq
+        rid = response_id or ('resp_%d' % self.seq)
         iid = 'item_out_%d' % self.seq
         pcm = self.audio if audio is None else audio
         await self.send({'type': 'response.created',
@@ -463,7 +511,6 @@ class FakeSpeaches:
         except asyncio.TimeoutError:
             return None
 
-
 class PortalServer:
     async def __aenter__(self):
         self._ctx = serve(server.ws_handler, '127.0.0.1', 0,
@@ -481,7 +528,6 @@ class PortalServer:
         return connect('%s/?intent=%s&room=%s' % (self.url, intent, room),
                        ping_interval=None, **kw)
 
-
 async def recv_json(ws, timeout=3.0):
     while True:
         msg = await asyncio.wait_for(ws.recv(), timeout)
@@ -489,13 +535,11 @@ async def recv_json(ws, timeout=3.0):
             continue
         return json.loads(msg)
 
-
 async def recv_binary(ws, timeout=3.0):
     while True:
         msg = await asyncio.wait_for(ws.recv(), timeout)
         if isinstance(msg, bytes):
             return msg
-
 
 async def collect_until(ws, kind, timeout=5.0):
     """Every JSON frame up to and including the first with t == kind."""
@@ -505,7 +549,6 @@ async def collect_until(ws, kind, timeout=5.0):
         out.append(msg)
         if msg.get('t') == kind:
             return out
-
 
 async def drain_for(ws, seconds=1.0):
     """Every JSON frame that arrives inside the window, arrival order intact."""
@@ -523,7 +566,6 @@ async def drain_for(ws, seconds=1.0):
         if not isinstance(msg, bytes):
             out.append(json.loads(msg))
 
-
 async def collect_until_any(ws, kinds, timeout=5.0):
     out = []
     while True:
@@ -532,13 +574,11 @@ async def collect_until_any(ws, kinds, timeout=5.0):
         if msg.get('t') in kinds:
             return out
 
-
 async def chat_turn(case, chat, text):
     await chat.send(json.dumps({"t": "chat", "text": text}))
     frames = await collect_until_any(chat, TURN_DONE)
     case.assertNotIn('chat_err', kinds(frames))
     return frames
-
 
 async def finish_turn(chat, *socks):
     frames = await collect_until_any(chat, TURN_DONE)
@@ -546,12 +586,10 @@ async def finish_turn(chat, *socks):
         await ws.close()
     return frames
 
-
 def tool_results(frames, name):
     """The tool_result frames one named tool produced, in arrival order."""
     return [f for f in frames if f.get('t') == 'tool_result'
             and f.get('name') == name]
-
 
 def disk_bytes(dirpath):
     """Every byte under a store's directory, db sidecars included, so a
@@ -561,7 +599,6 @@ def disk_bytes(dirpath):
         with open(os.path.join(dirpath, name), 'rb') as f:
             blobs += f.read()
     return blobs
-
 
 async def eventually(check, timeout=3.0):
     """Bounded poll for a fire-and-forget side effect: the first truthy
@@ -573,7 +610,6 @@ async def eventually(check, timeout=3.0):
         if got or asyncio.get_running_loop().time() > deadline:
             return got
         await asyncio.sleep(0.02)
-
 
 async def attach_bridge(portal, room, chat_ws, tools=None, write=False,
                         caps=None):
@@ -591,7 +627,6 @@ async def attach_bridge(portal, room, chat_ws, tools=None, write=False,
             assert msg['write'] is write, msg
             return bridge
 
-
 async def serve_tool_calls(bridge, count, reply='file contents'):
     seen = []
     for _ in range(count):
@@ -601,14 +636,12 @@ async def serve_tool_calls(bridge, count, reply='file contents'):
                                       "content": reply}))
     return seen
 
-
 async def open_chat(portal, room):
     """Chat socket past its two greeting frames, so the Room exists."""
     ws = await portal.connect('realtime', room)
     await recv_json(ws)
     await recv_json(ws)
     return ws
-
 
 def reset_rooms():
     server.ROOMS.clear()

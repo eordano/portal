@@ -15,11 +15,9 @@ HEADLINE = ("n", "acc", "nll", "brier", "ece", "confident_error_rate", "coverage
 THRESHOLDS = (0.5, 0.8, 0.9)
 NO_CALL = {"none", "no_tool"}
 
-
 def s1_confidence(p):
     k = len(p)
     return 1.0 if k == 1 else (max(p) - 1 / k) / (1 - 1 / k)
-
 
 def summarize(run):
     report = json.loads((run / "report.json").read_text())
@@ -37,7 +35,6 @@ def summarize(run):
         out["whether"] = round(sum((pick(r) in NO_CALL) == (gold(r) in NO_CALL) for r in rows) / len(rows), 4)
         out["which_tool"] = round(sum(pick(r) == gold(r) for r in tool) / len(tool), 4) if tool else None
     return out
-
 
 if __name__ == "__main__":
     for arg in sys.argv[1:]:

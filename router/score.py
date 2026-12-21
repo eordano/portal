@@ -5,7 +5,6 @@ that did call one, and the always-none floor."""
 import json
 import sys
 
-
 def score(run, data=None, forced=None):
     rows = [r for l in open(f"{run}/predictions.jsonl") for r in json.loads(l)["rows"]]
     if data is not None:
@@ -28,7 +27,6 @@ def score(run, data=None, forced=None):
            "p>=0.8": f"{len(hi)}/{n} at {sum(hi) / len(hi):.3f}" if hi else "0"}
     misses = sorted({f"{g}->{p}" for g, p in zip(gold, pred) if g != p})
     return out, misses
-
 
 if __name__ == "__main__":
     for arg in sys.argv[1:]:

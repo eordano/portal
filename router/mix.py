@@ -10,13 +10,11 @@ import argparse
 import json
 import random
 
-
 ROUTER_INSTRUCTIONS = ("A voice assistant just heard the user's latest message. "
                        "Which tool should it call first to handle it? Choose none "
                        "if it should just answer.")
 ROUTER_NONE_DESC = "No tool: answer or chat directly from what is already known."
 NO_CALL = {"none", "no_tool"}
-
 
 def canonicalize(row):
     q = row.get("questions", {}).get("tool")
@@ -31,7 +29,6 @@ def canonicalize(row):
     if q.get("label") in NO_CALL:
         q["label"] = "none"
     return row
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -60,7 +57,6 @@ def main():
         with open(f"{a.out}/{name}.jsonl", "w") as o:
             o.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
         print(name, len(rows))
-
 
 if __name__ == "__main__":
     main()

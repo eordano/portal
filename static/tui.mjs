@@ -1,18 +1,3 @@
-// TUI for the portal console bridge. Dependency-free: readline keypress
-// events plus ANSI clear+home full redraws, nothing fancier, so it degrades
-// gracefully on narrow terminals. Activates only when connect.mjs runs on a
-// TTY; without one the bridge keeps its plain log lines.
-//
-// Engine boundary consumed here (defined at the top of connect.mjs -- keep
-// the two files in sync): caps, on(fn), pending(), decide(id, verdict),
-// policy(), modeFor(tool [, key]), setMode(tool, mode), dropPattern(list, i),
-// toolNames(), activity(), audit(limit). modeFor is called without a key
-// here: the permissions view wants the tool's base mode, patterns ignored.
-//
-// Keys: a allow once, A always-allow the tool, p promote the exact command
-// to allow_patterns, d deny, D always-deny the tool (all act on the oldest
-// pending ask); h history, P permissions, q back to activity, ctrl-c quits
-// the bridge.
 import process from 'node:process';
 import readline from 'node:readline';
 

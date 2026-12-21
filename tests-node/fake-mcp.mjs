@@ -1,6 +1,3 @@
-// A tiny MCP server for the bridge tests: three tools over stdio, or over
-// streamable HTTP with --http (prints "PORT <n>" once listening; --sse answers
-// in event-stream form). Not a fixture of any real server.
 import http from 'node:http';
 import process from 'node:process';
 

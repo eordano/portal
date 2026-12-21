@@ -1,6 +1,7 @@
 {
   "outbound": {
     "activity": { "lanes": ["admin"], "web": "ignored", "rock": "ignored" },
+    "audio_codec": { "lanes": ["audio"], "web": "read", "rock": "audio" },
     "audio_err": { "lanes": ["audio"], "web": "read", "rock": "audio" },
     "auto": { "lanes": ["chat"], "web": "read", "rock": "ignored" },
     "bridge": { "lanes": ["chat"], "web": "read", "rock": "ignored" },

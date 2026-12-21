@@ -1,47 +1,3 @@
-// The exec-and-permissions half of the console bridge, extracted from
-// connect.mjs so `node --test` can import it without opening a websocket.
-// connect.mjs owns the connection, flags and the fs tools; tui.mjs owns
-// rendering and input; this module owns everything between: the exec tool
-// implementations (shell, tmux, other Claude Code sessions, named agents --
-// every child process spawned from an argv array, nothing shell-interpolated
-// by the bridge itself), the permission engine with its ask queue, the policy
-// file, and the audit JSONL.
-//
-// Engine boundary, consumed by tui.mjs (keep the three files in sync):
-//   engine.caps           -> string[] like ['fs','write','tmux','shell','claude','agent']
-//   engine.on(fn)         -> subscribe; events are {t:'activity',rec},
-//                            {t:'ask',ask}, {t:'settled',id}, {t:'policy'},
-//                            {t:'status',line}
-//   engine.status(line)   -> emit a status line through the event stream
-//   engine.pending()      -> open asks oldest first: {id,tool,target,label,deadline}
-//   engine.decide(id, v)  -> v: 'allow'|'always-allow'|'allow-pattern'|'deny'|'always-deny'
-//   engine.policy()       -> {tools:{name:mode}, allow_patterns:[], deny_patterns:[]}
-//   engine.modeFor(t, k)  -> effective mode 'ask'|'allow'|'deny' for tool t,
-//                            pattern key k; omit k for the tool's base mode
-//                            with patterns ignored
-//   engine.setMode(t, m)  -> m: 'ask'|'allow'|'deny', persisted
-//   engine.dropPattern(list, i) -> remove entry i of 'allow_patterns'|'deny_patterns'
-//   engine.toolNames()    -> names of the tools this bridge advertises
-//   engine.activity()     -> newest-first in-memory feed of audit records
-//   engine.audit(limit)   -> newest-first records from the audit JSONL
-//   engine.gate(t, key, label) -> Promise<{allow, why}>; blocks up to 60s on
-//                            'ask' (interactive) or denies it at once
-//                            (interactive: false); label is what the TUI
-//                            shows the human
-//   engine.record(rec)    -> append rec to the audit JSONL and the feed
-//
-// Pattern entries are '<tool>:<prefix>' strings matched on whole words:
-// 'sh_run:git status' allows 'git status' and 'git status --short' but not
-// 'git statusx'. deny_patterns win over allow_patterns; both win over the
-// per-tool mode. A gated call no verdict reaches within the ask window is
-// denied, and the tool result says the human did not approve it.
-//
-// makeEngine({interactive: false}) is daemon mode: every gate resolves from
-// policy alone -- allow-mode tools and allow_patterns pass, everything else
-// denies immediately, no ask is ever queued. The daemon's OS process is the
-// outer permission boundary -- run the bridge as a restricted user/service
-// account and the browser user gets exactly that account's reach; the policy
-// file narrows further within it.
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -52,6 +8,7 @@ export const ASK_MS = 60 * 1000;
 export const MODES = ['ask', 'allow', 'deny'];
 export const GATED = new Set(['sh_run', 'tmux_list', 'tmux_read', 'tmux_run',
                               'tmux_wait', 'tmux_send', 'agent_run',
+                              'agy_list', 'agy_ask',
                               'claude_list', 'claude_ask', 'codex_list', 'codex_ask']);
 
 export function clampTimeout(v, dflt) {
@@ -96,11 +53,6 @@ export function runProc(argv, timeoutS, stdin) {
   });
 }
 
-// The `pane` wrapper (bin/pane) is the operator's own way of driving panes,
-// and when it is on PATH the tmux tools go through it rather than re-typing
-// the same tmux incantations here: one implementation of the marker dance,
-// and the same failure text a human sees. tmux_send stays raw tmux -- a bare
-// key name like C-c is the one thing pane cannot express.
 export function findPane(env = process.env) {
   for (const dir of String(env.PATH || '').split(path.delimiter)) {
     if (!dir) continue;
@@ -130,12 +82,6 @@ export function paneId(p) {
   return p;
 }
 
-// Marker semantics copied from the proven bin/pane wrapper, both points load
-// bearing there: success/failure is reported via && / || (a literal $? is a
-// parse error in fish, which rejects the whole line so the command never
-// runs), and the marker is typed as m'_'0 so the echoed command line never
-// matches the scan for m_0 -- otherwise the wait would return before the
-// command ran.
 export function markerTyped(cmd, mark) {
   let c = String(cmd);
   while (/[ \t;]$/.test(c)) c = c.slice(0, -1);
@@ -154,28 +100,16 @@ export function paneTail(text, mark, lines = 20) {
     .slice(-lines).join('\n');
 }
 
-// Claude Code runs in the terminal's alternate screen, so a pane holding one
-// has NO tmux scrollback (history_size is 0): capture-pane can only ever
-// return the visible screen. Everything below is therefore written against
-// one screenful -- a reply longer than the pane is tall has genuinely scrolled
-// out of reach, and claude_ask says so rather than returning a silent prefix.
 
-// The live input box is the signature, not any single string: a shell pane
-// that merely printed "esc to interrupt" (a grep over this very file does)
-// would false-positive on markers alone. The box is a rule line, a prompt line
-// and a closing rule, always at the bottom of the screen.
 const CLAUDE_RULE = /^\s*[\u2500\u2501\u2550]{8,}/;
 const CLAUDE_PROMPT_LINE = /^\s*(?:\u276f|>|\u2502\s*>)/;
 const CLAUDE_BUSY = /\besc to interrupt\b/;
-// A dialog (a permission ask, the trust-this-folder gate) replaces the input
-// box, so it needs its own signature. Matching on the question is hopeless --
-// the wordings differ per dialog -- so it is the structure that is matched: a
-// selected numbered choice plus the confirm footer every dialog carries.
 const CLAUDE_CHOICE = /^\s*[\u2502\u2503]?\s*\u276f\s*\d+\.\s/m;
 const CLAUDE_FOOT = /(Enter to confirm|esc to cancel|Do you want|Would you like|proceed\?)/i;
 const CLAUDE_CHROME = 14;
 const CLAUDE_DIALOG_LINES = 30;
 const CLAUDE_MAX_PANES = 80;
+const TMUX_CAPTURE_CONCURRENCY = 8;
 const CLAUDE_POLL_MS = 1000;
 const CLAUDE_PASTE_MS = 300;
 const CLAUDE_START_MS = 10000;
@@ -183,6 +117,37 @@ const CLAUDE_CALM = 3;
 let claudeSeq = 0;
 
 const sleep = (ms) => new Promise((wake) => setTimeout(wake, ms));
+
+export async function mapWithConcurrency(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function listAndCapturePanes() {
+  const r = await runProc(['tmux', 'list-panes', '-a', '-F',
+    '#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_current_path}'], 10);
+  if (r.code !== 0) throw new Error(r.out.trim() || 'tmux list-panes failed');
+  const all = r.out.trim().split('\n').filter((l) => l);
+  const targets = [];
+  for (const line of all.slice(0, CLAUDE_MAX_PANES)) {
+    const [id, cmd, cwd] = line.split('\t');
+    if (id) targets.push({ id, cmd, cwd });
+  }
+  const rows = await mapWithConcurrency(targets, TMUX_CAPTURE_CONCURRENCY, async ({ id, cmd, cwd }) => {
+    const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', id], 10);
+    return { id, cmd, cwd, text: cap.code === 0 ? cap.out : '' };
+  });
+  return { all, rows };
+}
 
 async function claudeCapture(target, pane) {
   const r = await runProc(['tmux', 'capture-pane', '-p', '-t', target], 10);
@@ -207,9 +172,6 @@ export function claudeBoxIndex(lines) {
   return -1;
 }
 
-// 'busy' | 'idle' | 'prompt' for a pane running Claude Code, null for anything
-// else. 'prompt' means the session is blocked on its own permission dialog:
-// typing at it would answer that dialog, not start a turn.
 export function claudeState(text) {
   const real = realLines(text);
   const box = claudeBoxIndex(real);
@@ -220,16 +182,10 @@ export function claudeState(text) {
   return CLAUDE_BUSY.test(real.slice(-CLAUDE_CHROME).join('\n')) ? 'busy' : 'idle';
 }
 
-// Drop the input box and everything under it (closing rule, status line), which
-// is the whole of the chrome -- it always sits at the bottom. With no box (a
-// permission dialog) the dialog text is the useful part, so nothing is cut.
 export function claudeTranscript(text) {
   const lines = realLines(text);
   const box = claudeBoxIndex(lines);
   if (box < 0) return lines;
-  // Just above the box sit transient right-aligned hints ('new task? /clear to
-  // save 370.9k tokens', '\u25cf high \u00b7 /effort'). Nothing the model writes is
-  // indented that far, so the margin is what identifies them, not their words.
   let end = box - 1;
   while (end > 0 && /^ {40,}\S/.test(lines[end - 1])) end--;
   return lines.slice(0, end);
@@ -246,10 +202,6 @@ export const CLAUDE_SCROLLED =
   '(nothing new on screen -- the reply may have scrolled past the top of the pane;'
   + ' make the pane taller or ask for a shorter answer)';
 
-// A submitted turn is echoed into the transcript as '\u276f <first line>' at
-// column 0, and nothing the model prints starts that way, so the echo is the
-// one anchor worth trusting. Matching the prefix and not just the text matters:
-// a short prompt ('continue') also occurs inside the answer.
 function echoIndex(lines, prompt, marker = '\u276f') {
   const want = String(prompt || '').split('\n')[0].trim();
   if (!want) return -1;
@@ -261,27 +213,18 @@ function echoIndex(lines, prompt, marker = '\u276f') {
   return -1;
 }
 
-// What is new on screen between two captures. The prompt echo is the boundary;
-// the last line of the before-screen is the fallback for when the echo is not
-// findable (Claude Code collapses a long paste to a placeholder), and that
-// fallback is only trusted when it leaves something behind -- anchoring on a
-// line that is now the last one on screen would silently return nothing.
 export function claudeReply(before, after, prompt, transcript = claudeTranscript, marker = '\u276f') {
   const a = transcript(after);
   let start = 0;
   const echo = echoIndex(a, prompt, marker);
   if (echo >= 0) {
     start = echo + 1;
-    // A multi-line prompt echoes its remaining lines under the first; they are
-    // the question, not the answer.
     for (const line of String(prompt).split('\n').slice(1)) {
       const want = line.trim();
       if (want && (a[start] || '').trim() === want) start++;
     }
   } else {
     const b = transcript(before).filter((l) => l.trim());
-    // An unchanged screen means the turn left no trace: say so rather than
-    // hand back the previous answer as if it were this one.
     if (b.length && a.filter((l) => l.trim()).join('\n') === b.join('\n')) {
       return CLAUDE_SCROLLED;
     }
@@ -308,9 +251,6 @@ export function claudeListing(found) {
 }
 
 
-// Codex's composer uses › and a model/context footer. Require both: command
-// names alone miss ssh/bwrap sessions and transcript text alone is ambiguous.
-// Braille particles are decoration in the fleet TUI, never input text.
 function codexLines(text) {
   return realLines(String(text).replace(/[\u2800-\u28ff]/g, ''));
 }
@@ -331,8 +271,6 @@ export function codexState(text) {
   const footer = lines.findIndex((line, i) => i > box && /(?:\bgpt-[\w.-]+\b|\b\d+% context left\b|\? for shortcuts)/.test(line));
   if (lines.slice(box + 1, footer).some(line => line.trim())) return 'prompt';
   const input = lines[box].replace(/^\s*›\s*/, '').trim();
-  // A blank or recognized placeholder is safe to paste into; anything else
-  // belongs to the human, including slash-command menus and pasted drafts.
   return (!input || CODEX_PLACEHOLDER.test(input)) ? 'idle' : 'prompt';
 }
 export function codexTranscript(text) {
@@ -342,8 +280,6 @@ export function codexTranscript(text) {
 export function codexReply(before, after, prompt) {
   const lines = codexTranscript(after);
   const want = String(prompt || '').replace(/\s+/g, ' ').trim();
-  // A terminal wraps long prompts without preserving their source newlines.
-  // Consume the echoed question across visual lines before returning a reply.
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!/^\s*›/.test(lines[i])) continue;
     const first = lines[i].replace(/^\s*›\s*/, '').trim();
@@ -370,6 +306,42 @@ export function codexListing(found) {
 }
 const codexAsks = new Set();
 
+function agyBox(lines) {
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) {
+    if (/^\s*[\u276f›>](?!\s*\d+\.)/.test(lines[i])
+        && /(?:antigravity|\bagy\b|gemini[\s-]|\baccept-edits\b|\bauto mode\b|\bplan mode\b|shift\+tab|\? for shortcuts|esc to cancel)/i.test(lines.slice(Math.max(0, i - 1)).join('\n'))) {
+      return i;
+    }
+  }
+  return -1;
+}
+export function agyState(text, cmd = '') {
+  const lines = codexLines(text), tail = lines.slice(-16).join('\n');
+  const isAgyCmd = /\b(agy|antigravity)\b/i.test(String(cmd || ''));
+  const box = agyBox(lines);
+  if (box < 0 && !isAgyCmd) return null;
+  if (/(?:esc to cancel|enter to (?:confirm|select)|allow\b.*\bdeny\b)/i.test(tail) && /^\s*[\u276f›>]\s*\d+\./m.test(tail)) return 'prompt';
+  if (/esc to (?:interrupt|cancel)|thinking|working|running/i.test(lines.slice(-10).join('\n'))) return 'busy';
+  return 'idle';
+}
+export function agyTranscript(text) {
+  const lines = codexLines(text), box = agyBox(lines);
+  return box < 0 ? lines : lines.slice(0, box);
+}
+export function agyReply(before, after, prompt) {
+  return claudeReply(before, after, prompt, agyTranscript, '\u276f');
+}
+export function agyPanes(rows) {
+  return (rows || []).flatMap((r) => {
+    const state = agyState(r.text, r.cmd);
+    return state ? [{ pane: r.id, state, cwd: r.cwd || '', cmd: r.cmd || '' }] : [];
+  });
+}
+export function agyListing(found) {
+  return found.length ? claudeListing(found) : '(no recognized Antigravity (agy) pane on this host)';
+}
+const agyAsks = new Set();
+
 export function buildAgents(raw) {
   const agents = {};
   for (const [name, spec] of Object.entries(raw || {})) {
@@ -381,8 +353,6 @@ export function buildAgents(raw) {
   return agents;
 }
 
-// {prompt} is replaced as (part of) one argv element and never rebuilt into a
-// shell string, so nothing in the prompt can be interpolated.
 export function substitutePrompt(argv, prompt) {
   return argv.map((a) => (a === '{prompt}' ? prompt : a));
 }
@@ -395,11 +365,11 @@ export function patternKey(name, input) {
     case 'tmux_read': return String(input.pane || '');
     case 'tmux_wait': return String(input.pane || '');
     case 'agent_run': return String(input.agent || '');
-    // Which session is being driven is the sensitive axis, not the wording of
-    // the prompt, so 'always allow' pins a pane the way tmux_read does.
+    case 'agy_ask':
     case 'codex_ask':
     case 'claude_ask': return String(input.pane || '');
     case 'tmux_list': return '';
+    case 'agy_list':
     case 'codex_list':
     case 'claude_list': return '';
     default: return String(input.path || input.pattern || '');
@@ -415,6 +385,8 @@ export function describe(name, input) {
     case 'tmux_read': return `pane ${input.pane}`;
     case 'tmux_wait': return `pane ${input.pane} wait for /${input.marker}/`;
     case 'tmux_list': return 'list panes';
+    case 'agy_list': return 'list Antigravity (agy) panes';
+    case 'agy_ask': return `agy in ${input.pane}: ${String(input.prompt || '').slice(0, 60)}`;
     case 'codex_list': return 'list Codex panes';
     case 'codex_ask': return `codex in ${input.pane}: ${String(input.prompt || '').slice(0, 60)}`;
     case 'claude_list': return 'list Claude Code panes';
@@ -466,7 +438,7 @@ function paneTools(bin) {
   };
 }
 
-export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
+export function makeExecTools({ shell, tmux, pane, agents, agy, claude, codex }) {
   const tools = {};
   if (shell) {
     tools.sh_run = {
@@ -552,23 +524,87 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
       },
     };
   }
+  if (agy) {
+    tools.agy_list = {
+      async run() {
+        const { all, rows } = await listAndCapturePanes();
+        const listing = agyListing(agyPanes(rows));
+        return all.length > CLAUDE_MAX_PANES
+          ? `${listing}\n(only the first ${CLAUDE_MAX_PANES} of ${all.length} panes`
+            + ' were examined)'
+          : listing;
+      },
+    };
+    tools.agy_ask = {
+      async run({ pane, prompt, timeout_s }) {
+        const t = paneId(pane);
+        if (typeof prompt !== 'string' || !prompt.trim()) {
+          throw new Error('prompt must be a non-empty string');
+        }
+        if (agyAsks.has(t)) throw new Error(`${pane} already has an Antigravity (agy) request in flight`);
+        agyAsks.add(t);
+        try {
+          const before = await claudeCapture(t, pane);
+          const state = agyState(before);
+          if (state === null) {
+            throw new Error(`${pane} is not running Antigravity (agy) (no input box on`
+              + ' its screen); agy_list shows the panes that are');
+          }
+          if (state === 'busy') {
+            throw new Error(`${pane} is mid-turn; wait for agy_list to show it`
+              + ' idle before asking');
+          }
+          if (state === 'prompt') {
+            throw new Error(`${pane} is blocked on its own permission dialog;`
+              + ' answer that with tmux_send first');
+          }
+          const buf = `portal-${process.pid}-${++claudeSeq}`;
+          const load = await runProc(['tmux', 'load-buffer', '-b', buf, '-'], 10, prompt);
+          if (load.code !== 0) throw new Error(load.out.trim() || 'tmux load-buffer failed');
+          const paste = await runProc(['tmux', 'paste-buffer', '-p', '-d', '-b', buf, '-t', t], 10);
+          if (paste.code !== 0) throw new Error(paste.out.trim() || `no such pane: ${pane}`);
+          await sleep(CLAUDE_PASTE_MS);
+          const enter = await runProc(['tmux', 'send-keys', '-t', t, 'Enter'], 10);
+          if (enter.code !== 0) throw new Error(enter.out.trim() || `no such pane: ${pane}`);
+
+          const deadline = Date.now() + clampTimeout(timeout_s, 300) * 1000;
+          const startBy = Date.now() + CLAUDE_START_MS;
+          let seen = before, busy = false, calm = 0;
+          for (;;) {
+            await sleep(CLAUDE_POLL_MS);
+            const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', t], 10);
+            if (cap.code !== 0) throw new Error(cap.out.trim() || `${pane} disappeared`);
+            seen = cap.out;
+            const st = agyState(seen);
+            if (st === 'prompt') {
+              return `${agyReply(before, seen, prompt)}\n(${pane} is waiting on a`
+                + ' permission dialog -- answer it with tmux_send, then read the pane)';
+            }
+            if (st === 'busy') { busy = true; calm = 0; }
+            else if (st === 'idle' && busy) { if (++calm >= CLAUDE_CALM) break; }
+            else if (!busy && Date.now() > startBy) break;
+            else calm = 0;
+            if (Date.now() > deadline) {
+              throw new Error(`TIMEOUT waiting for ${pane} to answer; it is still`
+                + ` working\n${agyReply(before, seen, prompt)}`);
+            }
+          }
+          const reply = agyReply(before, seen, prompt);
+          if (!busy && reply === CLAUDE_SCROLLED) {
+            return `${reply}\n(${pane} never showed a turn running -- check it with`
+              + ' tmux_read; the prompt may have been taken as a slash command)';
+          }
+          return reply;
+        } finally {
+          agyAsks.delete(t);
+        }
+      },
+    };
+  }
   if (claude) {
     tools.claude_list = {
       async run() {
-        const r = await runProc(['tmux', 'list-panes', '-a', '-F',
-          '#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_current_path}'], 10);
-        if (r.code !== 0) throw new Error(r.out.trim() || 'tmux list-panes failed');
-        // Every pane is captured and classified by what is on its screen: the
-        // process name is useless here, since a session reached over ssh shows
-        // as 'ssh' and a sandboxed one as 'bwrap'.
-        const all = r.out.trim().split('\n').filter((l) => l);
-        const rows = [];
-        for (const line of all.slice(0, CLAUDE_MAX_PANES)) {
-          const [id, cmd, cwd] = line.split('\t');
-          if (!id) continue;
-          const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', id], 10);
-          rows.push({ id, cmd, cwd, text: cap.code === 0 ? cap.out : '' });
-        }
+        const { all, rows } = await listAndCapturePanes();
         const listing = claudeListing(claudePanes(rows));
         return all.length > CLAUDE_MAX_PANES
           ? `${listing}\n(only the first ${CLAUDE_MAX_PANES} of ${all.length} panes`
@@ -596,10 +632,6 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
           throw new Error(`${pane} is blocked on its own permission dialog;`
             + ' answer that with tmux_send first');
         }
-        // Bracketed paste, not send-keys: typed text submits at the first
-        // newline, so a multi-line prompt would arrive as several truncated
-        // turns. paste-buffer -p hands the TUI the whole prompt as one input,
-        // and the Enter that submits it is a separate key.
         const buf = `portal-${process.pid}-${++claudeSeq}`;
         const load = await runProc(['tmux', 'load-buffer', '-b', buf, '-'], 10, prompt);
         if (load.code !== 0) throw new Error(load.out.trim() || 'tmux load-buffer failed');
@@ -621,12 +653,6 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
             return `${claudeReply(before, seen, prompt)}\n(${pane} is waiting on a`
               + ' permission dialog -- answer it with tmux_send, then read the pane)';
           }
-          // A turn stays busy from submit to answer, so a few quiet polls in
-          // a row mean it is over. A screen that parses as neither (a redraw, a
-          // pager) is not a finished turn and resets that count -- timing out
-          // with the tail beats calling a half-drawn screen the answer. Before
-          // any turn has started the grace window is what ends the wait: a
-          // prompt the TUI swallowed never goes busy at all.
           if (st === 'busy') { busy = true; calm = 0; }
           else if (st === 'idle' && busy) { if (++calm >= CLAUDE_CALM) break; }
           else if (!busy && Date.now() > startBy) break;
@@ -637,8 +663,6 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
           }
         }
         const reply = claudeReply(before, seen, prompt);
-        // No turn ran and nothing new is on screen: the text most likely landed
-        // somewhere other than a fresh prompt (a slash-command menu, a dialog).
         if (!busy && reply === CLAUDE_SCROLLED) {
           return `${reply}\n(${pane} never showed a turn running -- check it with`
             + ' tmux_read; the prompt may have been taken as a slash command)';
@@ -650,20 +674,7 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
   if (codex) {
     tools.codex_list = {
       async run() {
-        const r = await runProc(['tmux', 'list-panes', '-a', '-F',
-          '#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_current_path}'], 10);
-        if (r.code !== 0) throw new Error(r.out.trim() || 'tmux list-panes failed');
-        // Every pane is captured and classified by what is on its screen: the
-        // process name is useless here, since a session reached over ssh shows
-        // as 'ssh' and a sandboxed one as 'bwrap'.
-        const all = r.out.trim().split('\n').filter((l) => l);
-        const rows = [];
-        for (const line of all.slice(0, CLAUDE_MAX_PANES)) {
-          const [id, cmd, cwd] = line.split('\t');
-          if (!id) continue;
-          const cap = await runProc(['tmux', 'capture-pane', '-p', '-t', id], 10);
-          rows.push({ id, cmd, cwd, text: cap.code === 0 ? cap.out : '' });
-        }
+        const { all, rows } = await listAndCapturePanes();
         const listing = codexListing(codexPanes(rows));
         return all.length > CLAUDE_MAX_PANES
           ? `${listing}\n(only the first ${CLAUDE_MAX_PANES} of ${all.length} panes`
@@ -694,10 +705,6 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
             throw new Error(`${pane} has a draft or is blocked on its own permission dialog;`
               + ' clear it in the terminal first');
           }
-          // Bracketed paste, not send-keys: typed text submits at the first
-          // newline, so a multi-line prompt would arrive as several truncated
-          // turns. paste-buffer -p hands the TUI the whole prompt as one input,
-          // and the Enter that submits it is a separate key.
           const buf = `portal-${process.pid}-${++claudeSeq}`;
           const load = await runProc(['tmux', 'load-buffer', '-b', buf, '-'], 10, prompt);
           if (load.code !== 0) throw new Error(load.out.trim() || 'tmux load-buffer failed');
@@ -720,12 +727,6 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
               return `${codexReply(before, seen, prompt)}\n(${pane} is waiting on a`
                 + ' dialog or has input pending -- inspect it in the terminal)' ;
             }
-            // A turn stays busy from submit to answer, so a few quiet polls in
-            // a row mean it is over. A screen that parses as neither (a redraw, a
-            // pager) is not a finished turn and resets that count -- timing out
-            // with the tail beats calling a half-drawn screen the answer. Before
-            // any turn has started the grace window is what ends the wait: a
-            // prompt the TUI swallowed never goes busy at all.
             if (st === 'busy') { busy = true; calm = 0; }
             else if (st === 'idle' && busy) { if (++calm >= CLAUDE_CALM) break; }
             else if (!busy && Date.now() > startBy) {
@@ -739,8 +740,6 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
             }
           }
           const reply = codexReply(before, seen, prompt);
-          // No turn ran and nothing new is on screen: the text most likely landed
-          // somewhere other than a fresh prompt (a slash-command menu, a dialog).
           if (!busy && reply === CLAUDE_SCROLLED) {
             return `${reply}\n(${pane} never showed a turn running -- check it with`
               + ' tmux_read; the prompt may have been taken as a slash command)';
@@ -771,18 +770,9 @@ export function makeExecTools({ shell, tmux, pane, agents, claude, codex }) {
   return tools;
 }
 
-// These tools hand their string to a shell, so a remembered prefix guards the
-// command NAME and nothing after it: 'sh_run:git status' as a plain prefix
-// also matches 'git status; rm -rf ~' and 'git status $(curl evil)'. The
-// characters that turn a remainder into a second command are what disqualify
-// the match -- chaining, piping, substitution, redirection, subshells.
 export const SHELL_TOOLS = new Set(['sh_run', 'tmux_run']);
 export const SHELL_META = /[;&|`$<>(){}\n\r]/;
 
-// `strict` is set for allow lists only. A deny pattern must stay as broad as
-// a plain prefix: refusing to match 'git status; rm -rf ~' against a deny
-// entry for 'git status' would let the appended command through the very
-// list written to stop it.
 function patternHit(list, tool, key, strict = false) {
   if (!key) return false;
   const prefix = tool + ':';
@@ -866,9 +856,6 @@ export function makeEngine({ caps, toolNames, policyFile, auditFile,
       if (verdict === 'always-allow') { policy.tools[ask.tool] = 'allow'; save(); }
       if (verdict === 'always-deny') { policy.tools[ask.tool] = 'deny'; save(); }
       if (verdict === 'allow-pattern') {
-        // A target-less ask (tmux_list) has no command to pin a pattern to;
-        // an empty-suffix entry could never match patternHit, so promote to
-        // always-allow for the tool instead of persisting a dead row.
         if (!ask.target) {
           policy.tools[ask.tool] = 'allow';
           save();

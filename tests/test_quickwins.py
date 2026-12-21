@@ -18,12 +18,10 @@ import trajectory
 
 from test_meta import MetaCase
 
-
 class BrokenStore:
     """A store whose disk is gone: every write raises."""
     async def add_reminder(self, room, at, text):
         raise RuntimeError('disk gone')
-
 
 class NowTest(MetaCase):
     async def test_now_returns_a_plausible_timestamp_without_broadcasting(self):
@@ -41,7 +39,6 @@ class NowTest(MetaCase):
                       res['preview'])
         self.assertEqual(says(frames), ['Done.'],
                          'a pure result: only the scripted say is broadcast')
-
 
 class ReminderTest(MetaCase):
     async def reminder_turn(self, room, args):
@@ -137,7 +134,6 @@ class ReminderTest(MetaCase):
         self.assertEqual(left, [], 'the replayed reminder %d is marked '
                          'fired' % rid)
 
-
 class TurnDetectionTest(MetaCase):
     async def test_set_turn_detection_reaches_the_session_and_the_room(self):
         self.fake.push_sse(tool_stream([("c1", "set_turn_detection",
@@ -173,7 +169,6 @@ class TurnDetectionTest(MetaCase):
                               if e.get('type') == 'session.update']), 1,
                          'only the lane-open session.update went upstream')
 
-
 class HoldResumeTest(MetaCase):
     async def test_hold_then_resume_flips_auto_and_broadcasts_each_flip(self):
         self.fake.push_sse(tool_stream([("c1", "hold", {})]))
@@ -197,7 +192,6 @@ class HoldResumeTest(MetaCase):
         self.assertIn({"t": "auto", "on": False}, frames)
         self.assertFalse(server.ROOMS['hr2'].auto)
 
-
 class ChimeTest(MetaCase):
     async def test_chime_broadcasts_the_frame_and_reports(self):
         self.fake.push_sse(tool_stream([("c1", "chime", {})]))
@@ -209,7 +203,6 @@ class ChimeTest(MetaCase):
         res = tool_results(frames, 'chime')[0]
         self.assertTrue(res['ok'])
         self.assertEqual(res['preview'], 'chimed')
-
 
 if __name__ == '__main__':
     unittest.main()

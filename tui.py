@@ -35,8 +35,6 @@ from websockets.asyncio.client import connect
 FEED_MAX = 500
 BACKOFF_MAX = 15.0
 
-# The keys worth surfacing from a tool call's input, most telling first:
-# pane and cmd head the console-bridge calls the operator most wants to see.
 HEAD_KEYS = ('pane', 'cmd', 'path', 'pattern', 'query', 'url', 'agent',
              'keys', 'prompt', 'text')
 
@@ -101,7 +99,6 @@ def fmt_ago(sec):
     if sec < 3600:
         return '%dm%02ds' % (sec // 60, sec % 60)
     return '%dh%02dm' % (sec // 3600, sec % 3600 // 60)
-
 
 class App:
     def __init__(self, url):
@@ -228,8 +225,6 @@ class App:
         self.dirty.set()
 
     async def run(self):
-        # Created under the running loop: an Event built before asyncio.run
-        # belongs to a different loop on older Pythons.
         self.dirty = asyncio.Event()
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
@@ -248,7 +243,6 @@ class App:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
             sys.stdout.write('\x1b[H\x1b[2J')
             sys.stdout.flush()
-
 
 async def run_log(url, only_room):
     """Daemon mode: the same feed as the room view, one timestamped line per
@@ -282,7 +276,6 @@ async def run_log(url, only_room):
         await asyncio.sleep(delay)
         delay = min(delay * 2, BACKOFF_MAX)
 
-
 def main():
     ap = argparse.ArgumentParser(description='portal server operator TUI')
     ap.add_argument('--port', type=int,
@@ -294,8 +287,6 @@ def main():
     ap.add_argument('--token', default=os.environ.get('PORTAL_ADMIN_TOKEN', ''),
                     help='admin token, when the server requires one')
     args = ap.parse_args()
-    # The server only asks for a token when it was given one; a portal run by
-    # hand takes the bare URL exactly as before.
     url = 'ws://127.0.0.1:%d/?intent=admin' % args.port
     if args.token:
         url += '&token=' + quote(args.token, safe='')
@@ -306,7 +297,6 @@ def main():
             asyncio.run(App(url).run())
     except KeyboardInterrupt:
         pass
-
 
 if __name__ == '__main__':
     main()

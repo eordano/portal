@@ -36,16 +36,13 @@ TURN_CHARS = 700
 HISTORY_TURNS = 3
 NAME = re.compile(r'"name"\s*:\s*"([^"]+)"')
 
-
 def short(desc):
     desc = " ".join(str(desc or "").split())
     return re.split(r"(?<=[.:;])\s", desc, maxsplit=1)[0][:DESC_CHARS].rstrip(" .") or None
 
-
 def clip(s):
     s = " ".join(str(s).split())
     return s if len(s) <= TURN_CHARS else s[:TURN_CHARS - 1] + "…"
-
 
 def tool_map(tools):
     out = {}
@@ -61,7 +58,6 @@ def tool_map(tools):
             out[str(t["name"])] = short(t.get("description"))
     return out
 
-
 def json_objects(text):
     dec, i, out = json.JSONDecoder(), 0, []
     while True:
@@ -76,7 +72,6 @@ def json_objects(text):
         out.append(obj)
         i = end
 
-
 def record(source, history, tools, label):
     if not tools or (label != NONE and label not in tools):
         return None
@@ -84,7 +79,6 @@ def record(source, history, tools, label):
     return {"state": "\n".join(lines), "_meta": {"source": source},
             "questions": {"tool": {"type": "choice", "instructions": INSTRUCTIONS,
                                    "criteria": {NONE: NONE_DESC, **tools}, "label": label}}}
-
 
 def when2call(ds):
     for r in ds:
@@ -99,7 +93,6 @@ def when2call(ds):
                 yield record("when2call", history, tools, call.group(1) if call else NONE)
                 history.append(("Assistant", reply))
 
-
 def when2call_mcq(ds):
     for r in ds:
         tools = tool_map(r["tools"])
@@ -111,14 +104,12 @@ def when2call_mcq(ds):
         if label:
             yield record("when2call-mcq", [("User", r["question"])], tools, label)
 
-
 def xlam_irrelevance(ds):
     for r in ds:
         tools = tool_map(json.loads(r["tools"]) if isinstance(r["tools"], str) else r["tools"])
         answers = json.loads(r["answers"]) if isinstance(r["answers"], str) else r["answers"]
         label = answers[0]["name"] if answers else NONE
         yield record("xlam-irr", [("User", r["query"])], tools, label)
-
 
 def toolace(ds):
     for r in ds:
@@ -136,7 +127,6 @@ def toolace(ds):
             elif m["from"] == "assistant":
                 call = re.match(r"\s*\[\s*([^\(\[\]]+?)\s*\(", m["value"] or "")
                 history.append(("Assistant", f"(called {call.group(1)})" if call else m["value"]))
-
 
 def glaive(ds):
     for r in ds:
@@ -160,7 +150,6 @@ def glaive(ds):
                 call = NAME.search(text) if "<functioncall>" in text else None
                 history.append(("Assistant", f"(called {call.group(1)})" if call else text))
 
-
 def hermes(ds):
     for r in ds:
         tools = tool_map(json.loads(r["tools"]) if isinstance(r["tools"], str) else r["tools"])
@@ -172,7 +161,6 @@ def hermes(ds):
                 yield record("hermes", [("User", m["value"])], tools, call.group(1) if call else NONE)
                 break
 
-
 SOURCES = {
     "when2call": ("nvidia/When2Call", "train_sft", "train", when2call),
     "when2call-mcq": ("nvidia/When2Call", "test", "mcq", when2call_mcq),
@@ -181,7 +169,6 @@ SOURCES = {
     "glaive": ("glaiveai/glaive-function-calling-v2", None, "train", glaive),
     "hermes": ("NousResearch/hermes-function-calling-v1", "func_calling_singleturn", "train", hermes),
 }
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -212,7 +199,6 @@ def main():
                 o.write(json.dumps(r, ensure_ascii=False) + "\n")
         labels = Counter(r["questions"]["tool"]["label"] == NONE for r in recs)
         print(f"{name}: {len(recs)} records, no_tool {labels[True]}, tool {labels[False]}", flush=True)
-
 
 if __name__ == "__main__":
     main()

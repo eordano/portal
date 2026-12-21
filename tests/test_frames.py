@@ -11,7 +11,6 @@ ROOT = Path(__file__).resolve().parent.parent
 FRAMES = json.loads((ROOT / 'wire' / 'frames.json').read_text())
 LANES = {'chat', 'audio', 'tools', 'bridge', 'admin', 'session', 'ocr', 'code'}
 
-
 def is_get_t(node):
     return (isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -19,7 +18,6 @@ def is_get_t(node):
             and len(node.args) >= 1
             and isinstance(node.args[0], ast.Constant)
             and node.args[0].value == 't')
-
 
 class ServerVocabulary(unittest.TestCase):
 
@@ -122,7 +120,6 @@ class ServerVocabulary(unittest.TestCase):
                                     **spec.get('items', {})}.items():
                     self.assertIn(need, ('required', 'optional'),
                                   f'{side}.{name}.{field}')
-
 
 if __name__ == '__main__':
     unittest.main()

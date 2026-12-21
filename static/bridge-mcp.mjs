@@ -1,13 +1,3 @@
-// MCP forwarding for the console bridge: `--mcp <spec>` starts (or dials) a
-// Model Context Protocol server, lists its tools once, and advertises each
-// one to portal as an ask-gated bridge tool named mcp_<server>_<tool>. A call
-// is forwarded as tools/call and the content blocks come back as text.
-//
-// Transports: stdio (a command line, newline-delimited JSON-RPC) and
-// streamable HTTP (an http(s) URL; JSON or SSE responses, Mcp-Session-Id
-// kept across calls). Spec forms: "cmd args...", "name=cmd args...",
-// "https://host/mcp", "name=https://host/mcp", or a JSON object
-// {"name", "argv"} / {"name", "url"}.
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
@@ -74,9 +64,6 @@ export function toolKey(server, tool) {
   return `${MCP_PREFIX}${clean(server)}_${clean(tool)}`.slice(0, 64);
 }
 
-// Portal validates every call against the advertised schema and treats an
-// undeclared key as an error, so a tool that declares no properties is
-// marked open rather than made uncallable.
 export function normalizeSchema(schema) {
   const s = schema && typeof schema === 'object' ? { ...schema } : {};
   s.type = 'object';
@@ -259,15 +246,12 @@ export async function startMcp(specs, log) {
       log(`[mcp] ${spec.name}: ${client.tools.length} tool(s)${client.server.name ? ` from ${client.server.name}` : ''}`);
     }
   } catch (e) {
-    // One bad spec must not leave the good ones running headless.
     for (const c of clients) c.close();
     throw e;
   }
   return clients;
 }
 
-// Bridge tool runners with the descriptor hello() advertises; a name that
-// collides after cleaning keeps the first tool and drops the rest, loudly.
 export function mcpTools(clients, log = () => {}) {
   const tools = {};
   for (const client of clients) {

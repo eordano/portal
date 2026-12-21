@@ -15,10 +15,8 @@ import server
 CONNECT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        'static', 'connect.mjs')
 
-
 def system_of(request):
     return request['payload']['messages'][0]['content']
-
 
 @unittest.skipIf(shutil.which('node') is None, 'the real bridge needs node')
 class ProjectInstructionsTest(fakes.AgentCase):
@@ -92,7 +90,6 @@ class ProjectInstructionsTest(fakes.AgentCase):
             await self.turn(chat)
             self.assertNotIn('Project instructions', system_of(self.fake.requests[-1]))
             await chat.close()
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -35,15 +35,11 @@ from websockets.asyncio.client import connect
 
 BACKOFF_MAX = 15.0
 CONNECT_WAIT = 6.0
-# EXEC_TOOL_TIMEOUT server-side is 60+300+30 and a call may stretch it to
-# ~690s with timeout_s; past that the server itself reports the timeout, so
-# the shim only needs a ceiling above every server-side one.
 CALL_TIMEOUT = 720.0
 MAX_WS_MESSAGE = 8 * 1024 * 1024
 
 def log(line):
     print("[portal-mcp] %s" % line, file=sys.stderr, flush=True)
-
 
 class Lane:
     """The portal side: one tools-lane socket, reconnected forever, with
@@ -93,7 +89,6 @@ class Lane:
             if before != after and self.on_tools_changed:
                 await self.on_tools_changed()
         elif t == "bridge":
-            # Status frames carry names only; ask for the full schemas.
             if self.ws:
                 await self.ws.send(json.dumps({"t": "tools"}))
         elif t == "result":
@@ -108,10 +103,6 @@ class Lane:
         self.pending.clear()
 
     async def call(self, name, arguments):
-        # A call can race the pump's (re)connect -- at client startup, and
-        # after a portal restart. Give the lane a moment before declaring
-        # the portal unreachable, or the first call after a blip fails for
-        # no reason the caller can act on.
         for _ in range(int(CONNECT_WAIT / 0.1)):
             if self.ws is not None:
                 break
@@ -136,7 +127,6 @@ class Lane:
         finally:
             self.pending.pop(cid, None)
 
-
 def tool_content(name, res):
     """MCP content blocks for one lane result. read_bytes carrying an image
     becomes an image block -- that is the reason this shim exists."""
@@ -150,7 +140,6 @@ def tool_content(name, res):
         except (ValueError, KeyError):
             pass
     return [{"type": "text", "text": str(text)}]
-
 
 class Mcp:
     """Newline-delimited JSON-RPC 2.0 over stdio, the MCP way. One writer
@@ -196,9 +185,6 @@ class Mcp:
         elif method == "ping":
             await self.reply(rid, {})
         elif method == "tools/list":
-            # First listing waits briefly for the lane: Claude Code lists
-            # right at startup, and an empty answer there would hide every
-            # tool until the client happens to re-list.
             try:
                 await asyncio.wait_for(self.lane.connected_once.wait(),
                                        CONNECT_WAIT)
@@ -234,10 +220,7 @@ class Mcp:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            # Each request in its own task: a ten-minute bridge tool call
-            # must not stall the ping keeping the client happy.
             asyncio.ensure_future(self.handle(msg))
-
 
 async def run(url):
     lane = Lane(url)
@@ -246,12 +229,10 @@ async def run(url):
     writer = asyncio.create_task(mcp.writer())
     try:
         await mcp.reader()
-        # stdin closed: give the writer a beat to flush, then leave.
         await asyncio.sleep(0.1)
     finally:
         pump.cancel()
         writer.cancel()
-
 
 def lane_url(server, room):
     server = server.rstrip('/')
@@ -261,7 +242,6 @@ def lane_url(server, room):
     if not server.startswith(('ws://', 'wss://')):
         server = 'ws://' + server
     return '%s/?intent=tools&room=%s' % (server, quote(room, safe=''))
-
 
 def main():
     ap = argparse.ArgumentParser(description='portal tools lane as an MCP server')
@@ -275,7 +255,6 @@ def main():
         asyncio.run(run(lane_url(args.server, args.room)))
     except KeyboardInterrupt:
         pass
-
 
 if __name__ == '__main__':
     main()

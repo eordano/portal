@@ -15,8 +15,6 @@ from fakes import (TURN_DONE, PortalServer, collect_until_any,
 import server
 import trajectory
 
-
-
 class TrajectoryCase(fakes.AgentCase):
     ENV = dict(SPEAK_MIN_CHARS=10, META_ON=True, SPEACHES_WS='')
 
@@ -47,11 +45,6 @@ class TrajectoryCase(fakes.AgentCase):
             frames = await finish_turn(chat)
         return frames
 
-    # The store creates its schema lazily, on its first write, in a worker
-    # thread of its own -- so a poll from here can arrive before the tables
-    # exist. That is "nothing recorded yet", not a failure, and treating it as
-    # one made these tests fail about half the time. Every other sqlite error
-    # still raises, so a genuinely broken query is not swallowed.
     NOT_YET = ('no such table', 'unable to open database file')
 
     def db_rows(self, sql, args=()):
@@ -82,7 +75,6 @@ class TrajectoryCase(fakes.AgentCase):
     def offered(request):
         return [t['function']['name'] for t in request['payload']['tools']]
 
-
 class OffStateTest(TrajectoryCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -102,7 +94,6 @@ class OffStateTest(TrajectoryCase):
         self.assertNotIn('remember stores a fact', system)
         self.assertEqual(os.listdir(self.tmp.name), [],
                          'off means nothing ever touches the disk')
-
 
 class RecordingTest(TrajectoryCase):
     async def test_a_meta_turn_records_the_user_turn_and_the_says(self):
@@ -147,7 +138,6 @@ class RecordingTest(TrajectoryCase):
         self.assertEqual(rows[-1], ('rewind', 'user', 'go'),
                          'the store keeps the full past; only the live '
                          'history rewinds')
-
 
 class RememberRecallTest(TrajectoryCase):
     async def test_remember_then_recall_round_trip(self):
@@ -196,13 +186,10 @@ class RememberRecallTest(TrajectoryCase):
         self.assertFalse(res['ok'])
         self.assertEqual(self.db_count('notes'), 0)
 
-
 class NotesPromptTest(TrajectoryCase):
     async def test_notes_reach_the_system_prompt_newest_first(self):
         await self.store.add_note('np1', 'Older fact.')
         await self.store.add_note('np1', 'Newer fact.')
-        # Notes load when the room materializes, not per turn, so the room
-        # is created here and the fetch waited out before the turn runs.
         server.get_room('np1')
         await eventually(lambda: server.ROOMS['np1'].notes)
         self.fake.push_sse(text_stream(["Hello."]))
@@ -221,7 +208,6 @@ class NotesPromptTest(TrajectoryCase):
         self.assertLessEqual(len(block), trajectory.NOTES_BYTES + 80)
         self.assertTrue(block.startswith('- note 099'),
                         'the newest note leads: %r' % block[:30])
-
 
 class CompactTest(TrajectoryCase):
     SUMMARY = 'We discussed three questions.'
@@ -321,7 +307,6 @@ class CompactTest(TrajectoryCase):
         self.assertNotIn('[conversation summary]',
                          json.dumps(server.ROOMS['cp3'].history))
 
-
 class HashedRoomTest(TrajectoryCase):
     async def test_room_names_never_reach_the_disk_in_plaintext(self):
         room = 'sekrit-magnolia-9931'
@@ -335,7 +320,6 @@ class HashedRoomTest(TrajectoryCase):
         self.assertIn(trajectory.room_hash(room).encode(), blobs,
                       'the writes landed under the hash')
         self.assertNotIn(room.encode(), blobs)
-
 
 if __name__ == '__main__':
     unittest.main()

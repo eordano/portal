@@ -7,7 +7,6 @@ from pathlib import Path
 
 from mix import canonicalize
 
-
 def clm_question(row):
     """Match Portal's CLM request: CLM embeds descriptions, not option keys."""
     row = canonicalize(row)
@@ -26,7 +25,6 @@ def clm_question(row):
                 "criteria": options}
     return {"state": row["state"], "questions": {"tool": question},
             "gold": {"tool": {"label": label}}}
-
 
 def convert_rows(path):
     rows, seen = [], {}
@@ -51,7 +49,6 @@ def convert_rows(path):
                          "gold": json.dumps(item["gold"], ensure_ascii=False)})
     return rows, set(seen)
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", required=True)
@@ -72,7 +69,6 @@ def main():
     for split, rows in (("train", train), ("test", test)):
         pq.write_table(pa.Table.from_pylist(rows), dest / f"{split}-000.parquet")
         print(f"{split}: {len(rows)} -> {dest / (split + '-000.parquet')}")
-
 
 if __name__ == "__main__":
     main()

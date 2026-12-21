@@ -1,7 +1,3 @@
-// The bridge's MCP forwarding (static/bridge-mcp.mjs) against the fake server
-// in fake-mcp.mjs, over stdio and over streamable HTTP:
-//
-//   node --test projects/portal/tests-node/mcp.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

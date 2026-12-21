@@ -7,17 +7,14 @@ import collections
 import json
 import random
 
-
 def load(path):
     return [json.loads(l) for l in open(path) if l.strip()]
-
 
 def write(path, rows):
     with open(path, "w") as o:
         for r in rows:
             r = {k: v for k, v in r.items() if k not in ("conv", "ts", "source")}
             o.write(json.dumps(r, ensure_ascii=False) + "\n")
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -57,7 +54,6 @@ def main():
         r["_meta"] = {"group_id": "real/" + r["conv"]}
     write(f"{a.out}/real.jsonl", real)
     print({k: len(v) for k, v in parts.items()}, "real", len(real))
-
 
 if __name__ == "__main__":
     main()
